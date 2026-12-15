@@ -2,7 +2,6 @@
 //! (Montagem, Pesagem, Injeção ou Ferramentaria) e se conecta ao servidor `biplas_server_claude`.
 //!
 //! Variáveis de ambiente (lidas também do `.env`, veja `.env.example`):
-//!   SENHA_CONFIG       senha para entrar na aba Configurações (obrigatória para acessá-la)
 //!   BIPLAS_SERVER_URL  endereço do servidor (padrão: http://localhost:3000); o definido na
 //!                      aba Configurações (em %APPDATA%\terminal_operacao) tem prioridade
 //!   BIPLAS_API_KEY     chave enviada em x-api-key, se o servidor exigir

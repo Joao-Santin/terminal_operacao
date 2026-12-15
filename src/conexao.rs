@@ -4,8 +4,8 @@
 //! Events), como o panorama_injetados. Isso basta para o servidor ver o
 //! terminal em "programas ativos" (pelos headers `x-programa`, `x-usuario`,
 //! `x-maquina`, `x-tipo-terminal`). Dos avisos que chegam, só interessam os
-//! que mudam a produção mostrada (OPs, Trello, realizado parcial): viram
-//! [`Estado::Recarregar`].
+//! que mudam a produção mostrada (OPs, Trello, realizado parcial e, na
+//! Injeção, os Dados P/ OP): viram [`Estado::Recarregar`].
 //!
 //! A conexão fica numa thread própria e é refeita sozinha se cair.
 
@@ -95,13 +95,61 @@ pub fn get_json(raiz: &str, caminho: &str) -> Result<serde_json::Value> {
     serde_json::from_str(&corpo).with_context(|| format!("resposta inválida do servidor em {caminho}"))
 }
 
+/// Confere a senha da aba Configurações no servidor (`SENHA_CONFIG_TERMINAL_OP`
+/// de lá; a senha em si nunca vem para o terminal). `Ok(false)` = senha errada.
+/// Bloqueia: chame fora da interface.
+pub fn verificar_senha(raiz: &str, senha: &str) -> Result<bool> {
+    let caminho = "/api/terminal-op/config/verificar";
+    let resp = cliente_http(crate::config::tipo(), Some(Duration::from_secs(15)))?
+        .post(format!("{raiz}{caminho}"))
+        .header("content-type", "application/json")
+        .body(serde_json::json!({ "senha": senha }).to_string())
+        .send()
+        .map_err(|e| anyhow::anyhow!("sem conexão com o servidor em {raiz} ({e})"))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Ok(false);
+    }
+    if !status.is_success() {
+        let corpo = resp.text().unwrap_or_default();
+        let msg = serde_json::from_str::<serde_json::Value>(&corpo)
+            .ok()
+            .and_then(|v| v["erro"].as_str().map(String::from))
+            .unwrap_or(corpo);
+        anyhow::bail!("{status}: {msg}");
+    }
+    Ok(true)
+}
+
+/// Lê `GET {raiz}{caminho}` como bytes (anexos; bloqueia: chame fora da interface).
+pub fn get_bytes(raiz: &str, caminho: &str) -> Result<Vec<u8>> {
+    let resp = cliente_http(crate::config::tipo(), Some(Duration::from_secs(120)))?
+        .get(format!("{raiz}{caminho}"))
+        .send()
+        .map_err(|e| anyhow::anyhow!("sem conexão com o servidor em {raiz} ({e})"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let corpo = resp.text().unwrap_or_default();
+        let msg = serde_json::from_str::<serde_json::Value>(&corpo)
+            .ok()
+            .and_then(|v| v["erro"].as_str().map(String::from))
+            .unwrap_or(corpo);
+        anyhow::bail!("{caminho} → {status}: {msg}");
+    }
+    Ok(resp.bytes().with_context(|| format!("resposta incompleta do servidor em {caminho}"))?.to_vec())
+}
+
 /// O aviso (`data:` do SSE) pede para recarregar a produção?
-fn aviso_recarrega(dados: &str) -> bool {
+fn aviso_recarrega(dados: &str, tipo: Option<TipoTerminal>) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(dados) else { return false };
     match v["tipo"].as_str() {
         Some("conectado" | "atrasado") => true,
         Some("sync") => v["estado"] == "concluido",
-        Some("dados") => v["recurso"] == "parciais",
+        Some("dados") => match v["recurso"].as_str() {
+            Some("parciais") => true,
+            Some("dados_op" | "checklists" | "fiqi") => tipo == Some(TipoTerminal::Injecao),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -146,7 +194,7 @@ fn escutar(raiz: &str, tipo: Option<TipoTerminal>, tx: &mpsc::UnboundedSender<Es
     for linha in BufReader::new(resp).lines() {
         let linha = linha?;
         if let Some(dados) = linha.strip_prefix("data:")
-            && aviso_recarrega(dados.trim())
+            && aviso_recarrega(dados.trim(), tipo)
             && tx.unbounded_send(Estado::Recarregar).is_err()
         {
             return Ok(());

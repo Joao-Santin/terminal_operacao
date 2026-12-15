@@ -2,7 +2,8 @@
 //! na aba Configurações. Ficam em `%APPDATA%\terminal_operacao\config.json`
 //! (ou ao lado do executável, se `APPDATA` não existir).
 //!
-//! A senha da aba Configurações NÃO fica aqui: vem de `SENHA_CONFIG` no `.env`.
+//! A senha da aba Configurações NÃO fica aqui: quem confere é o servidor
+//! (`SENHA_CONFIG_TERMINAL_OP` no `.env` de lá).
 
 use std::{
     path::PathBuf,
@@ -31,6 +32,19 @@ pub struct Config {
     /// a máquina do terminal (definida em Configurações); na Pesagem é a última
     /// escolhida na tela inicial.
     pub injetora: Option<String>,
+    /// Família da fonte do programa. `None` = `FONTE_PADRAO` (embutida no executável).
+    pub fonte: Option<String>,
+    /// Tabela "Volumes lançados": linhas por coluna e colunas por janela. `None` = 10 × 3.
+    pub volumes_linhas: Option<usize>,
+    pub volumes_colunas: Option<usize>,
+}
+
+/// Fonte embutida no executável (não precisa estar instalada no computador).
+pub const FONTE_PADRAO: &str = "JetBrainsMono Nerd Font";
+
+/// Família da fonte em uso: a das configurações ou a padrão.
+pub fn fonte() -> String {
+    atual().fonte.filter(|f| !f.trim().is_empty()).unwrap_or_else(|| FONTE_PADRAO.into())
 }
 
 /// Área em que o terminal de operação trabalha.
@@ -139,11 +153,6 @@ pub fn ajuste_balanca() -> crate::balanca::Ajuste {
         baud: c.balanca_baud.unwrap_or(crate::balanca::BAUD_PADRAO),
         pedido: c.balanca_pedido,
     }
-}
-
-/// Senha da aba Configurações (`SENHA_CONFIG` no `.env`). `None` = não definida.
-pub fn senha_config() -> Option<String> {
-    std::env::var("SENHA_CONFIG").ok().filter(|s| !s.is_empty())
 }
 
 /// Usuário do Windows (`USERNAME`).

@@ -8,6 +8,9 @@
 //!   de cada OP com a composição (insumos e consumo por peça), peso, unidade e estoque.
 //! - Banco próprio (`/api/panorama/parciais`): o realizado parcial de cada linha
 //!   de OP lançado no Panorama de Injetados.
+//! - Dados P/ OP (`/api/panorama/dados-op`, só no terminal de Injeção): o que a
+//!   Qualidade cadastrou no Panorama para cada produto (criticidade, checklists,
+//!   FIQI, volume e atenções). Casa com a linha da OP pelo código do produto.
 //!
 //! As contas seguem as do Panorama de Injetados: consumo por peça já com a perda;
 //! insumo de mão de obra (categoria "Mão-de-Obra" ou descrição "MO - ...") são
@@ -31,6 +34,8 @@ pub struct Dados {
 /// O que está em produção numa injetora.
 #[derive(Debug, Clone, Default)]
 pub struct Painel {
+    /// Títulos dos cartões do Trello abaixo do separador da injetora, na ordem do quadro.
+    pub cartoes: Vec<String>,
     pub ops: Vec<OpMaquina>,
     /// Cartões sem OP no título, OPs que não estão em aberto no eGestor...
     pub avisos: Vec<String>,
@@ -48,6 +53,8 @@ pub struct OpMaquina {
 /// Uma linha (produto) da OP.
 #[derive(Debug, Clone)]
 pub struct Linha {
+    /// Código do produto no eGestor.
+    pub cod_produto: Option<i64>,
     pub codigo_proprio: String,
     pub descricao: String,
     /// Peso líquido de uma peça (kg), do cadastro. 0 = não cadastrado.
@@ -57,6 +64,93 @@ pub struct Linha {
     /// Realizado parcial lançado (peças).
     pub feito: f64,
     pub insumos: Vec<Insumo>,
+    pub dados_op: SituacaoDadosOp,
+    /// Volumes lançados no realizado parcial (do mais antigo ao mais novo).
+    pub volumes: Vec<Volume>,
+}
+
+/// Se o produto da linha tem Dados P/ OP.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum SituacaoDadosOp {
+    /// Não foram buscados (outro tipo de terminal) ou a busca falhou (há um aviso no painel).
+    #[default]
+    SemBusca,
+    /// A Qualidade não cadastrou este produto.
+    SemCadastro,
+    Cadastrado(Box<DadosOp>),
+}
+
+/// Dados P/ OP de um produto, já com os nomes no lugar dos códigos.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DadosOp {
+    /// 1 a 6.
+    pub criticidade: i64,
+    pub checklist_criticidade: Option<Checklist>,
+    pub checklist_setup: Option<Checklist>,
+    pub fiqi: Option<Fiqi>,
+    /// Produto usado como volume (caixa, saco...): "código · descrição".
+    pub tipo_volume: String,
+    /// Peças por volume.
+    pub qtd_volume: f64,
+    pub atencoes: String,
+}
+
+/// Checklist de inspeção (tela Qualidade do Panorama), só para ler.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Checklist {
+    pub id: i64,
+    pub nome: String,
+    pub descricao: String,
+    /// Níveis de criticidade em que é chamada.
+    pub criticidades: Vec<i64>,
+    pub itens: Vec<ItemChecklist>,
+    pub versao: i64,
+    /// "2026-12-10T..." (vazio = não informado).
+    pub atualizado_em: String,
+    pub atualizado_por: String,
+    /// `false` = o Dados P/ OP aponta para uma checklist que não veio do servidor.
+    pub encontrada: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemChecklist {
+    pub descricao: String,
+    /// Respostas possíveis (ex.: Sim, Não, Não aplica).
+    pub opcoes: Vec<String>,
+}
+
+/// FIQI - Ficha de Inspeção de Qualidade Individual, só para ler.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Fiqi {
+    pub id: i64,
+    pub nome: String,
+    pub operacao: String,
+    /// "código · descrição" de cada ferramenta (produtos do eGestor).
+    pub ferramentas: Vec<String>,
+    pub inspecao: String,
+    pub observacoes: String,
+    pub anexos: Vec<Anexo>,
+    pub versao: i64,
+    pub atualizado_em: String,
+    pub atualizado_por: String,
+    /// `false` = o Dados P/ OP aponta para uma FIQI que não veio do servidor.
+    pub encontrada: bool,
+}
+
+/// Arquivo da FIQI (foto, desenho, PDF). Os bytes vêm de `/api/panorama/fiqi/anexos/{id}`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Anexo {
+    pub id: i64,
+    pub nome: String,
+    /// Tipo MIME ("image/jpeg", "application/pdf"...).
+    pub tipo: String,
+    pub descricao: String,
+}
+
+impl Anexo {
+    pub fn eh_imagem(&self) -> bool {
+        self.tipo.starts_with("image/")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +195,31 @@ impl Linha {
         self.quant * self.horas_pc()
     }
 
+    /// Criticidade dos Dados P/ OP (`None` = sem cadastro).
+    pub fn criticidade(&self) -> Option<i64> {
+        match &self.dados_op {
+            SituacaoDadosOp::Cadastrado(d) => Some(d.criticidade),
+            _ => None,
+        }
+    }
+
+    /// Quantos volumes a linha terá no fim: pedido ÷ peças por volume (dos Dados
+    /// P/ OP ou, sem eles, a do último volume lançado), arredondado para cima;
+    /// nunca menos que os já lançados.
+    pub fn volumes_previstos(&self) -> usize {
+        let qtd = match &self.dados_op {
+            SituacaoDadosOp::Cadastrado(d) if d.qtd_volume > 0.0 => Some(d.qtd_volume),
+            _ => self.volumes.last().map(|v| v.quant).filter(|&q| q > 0.0),
+        };
+        let previstos = qtd.map_or(0, |q| (self.quant / q).ceil().max(0.0) as usize);
+        previstos.max(self.volumes.len())
+    }
+
+    /// Horas do que já foi feito (feito parcial).
+    pub fn horas_feitas(&self) -> f64 {
+        self.feito.min(self.quant).max(0.0) * self.horas_pc()
+    }
+
     /// Horas para produzir o que falta.
     pub fn horas_restantes(&self) -> f64 {
         self.falta() * self.horas_pc()
@@ -133,15 +252,16 @@ impl Painel {
 // ============================================================== busca ===
 
 /// Busca no servidor em outra thread (a interface não trava).
-pub async fn carregar_async(raiz: String, maquina: Option<String>) -> Result<Dados, String> {
+/// `com_dados_op`: traz também os Dados P/ OP de cada produto.
+pub async fn carregar_async(raiz: String, maquina: Option<String>, com_dados_op: bool) -> Result<Dados, String> {
     let (tx, rx) = futures::channel::oneshot::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(carregar(&raiz, maquina.as_deref()).map_err(|e| format!("{e:#}")));
+        let _ = tx.send(carregar(&raiz, maquina.as_deref(), com_dados_op).map_err(|e| format!("{e:#}")));
     });
     rx.await.unwrap_or_else(|_| Err("a busca foi interrompida".into()))
 }
 
-fn carregar(raiz: &str, maquina: Option<&str>) -> Result<Dados> {
+fn carregar(raiz: &str, maquina: Option<&str>, com_dados_op: bool) -> Result<Dados> {
     let get = |caminho: &str| crate::conexao::get_json(raiz, caminho);
     let lista = get("/api/trello/listas/em-andamento")?;
     let maquinas = maquinas(&lista);
@@ -152,8 +272,151 @@ fn carregar(raiz: &str, maquina: Option<&str>) -> Result<Dados> {
     let (Some(ops), Some(produtos), Some(parciais)) = (ops.as_array(), produtos.as_array(), parciais.as_array()) else {
         bail!("o servidor não devolveu listas em OPs, produtos ou parciais");
     };
-    let painel = montar(&lista, ops, produtos, parciais, maquina);
+    // Sem os Dados P/ OP a produção continua na tela, com um aviso.
+    let (cadastros, erro) = match com_dados_op.then(|| buscar_cadastros(raiz)) {
+        None => (None, None),
+        Some(Ok(c)) => (Some(c), None),
+        Some(Err(e)) => (None, Some(format!("Não consegui buscar os Dados P/ OP: {e:#}"))),
+    };
+    let mut painel = montar(&lista, ops, produtos, parciais, cadastros.as_ref(), maquina);
+    painel.avisos.extend(erro);
+    buscar_volumes(raiz, &mut painel);
     Ok(Dados { maquinas, painel: Some(painel) })
+}
+
+/// Listas da tela Qualidade do Panorama, como o servidor as devolve.
+pub struct Cadastros {
+    dados_op: Vec<Value>,
+    checklists: Vec<Value>,
+    fiqi: Vec<Value>,
+}
+
+fn buscar_cadastros(raiz: &str) -> Result<Cadastros> {
+    let lista = |caminho: &str| match crate::conexao::get_json(raiz, caminho)? {
+        Value::Array(v) => Ok(v),
+        _ => bail!("o servidor não devolveu uma lista em {caminho}"),
+    };
+    Ok(Cadastros {
+        dados_op: lista("/api/panorama/dados-op")?,
+        checklists: lista("/api/panorama/checklists")?,
+        fiqi: lista("/api/panorama/fiqi")?,
+    })
+}
+
+impl Cadastros {
+    /// Dados P/ OP do produto (cada produto está em no máximo um registro).
+    fn do_produto(&self, cod: i64, produtos: &HashMap<i64, &Value>) -> SituacaoDadosOp {
+        let tem = |d: &&Value| d["produtos"].as_array().is_some_and(|p| p.iter().any(|c| inteiro(c) == Some(cod)));
+        let Some(d) = self.dados_op.iter().find(tem) else { return SituacaoDadosOp::SemCadastro };
+        // `None` = nada escolhido no cadastro.
+        let checklist = |id: &Value| {
+            let id = inteiro(id)?;
+            Some(match self.checklists.iter().find(|x| inteiro(&x["id"]) == Some(id)) {
+                Some(c) => checklist(c),
+                None => Checklist { id, nome: format!("nº {id}"), ..Checklist::default() },
+            })
+        };
+        let fiqi = |id: &Value| {
+            let id = inteiro(id)?;
+            Some(match self.fiqi.iter().find(|x| inteiro(&x["id"]) == Some(id)) {
+                Some(f) => fiqi(f, produtos),
+                None => Fiqi { id, nome: format!("nº {id}"), ..Fiqi::default() },
+            })
+        };
+        let volume = inteiro(&d["tipo_volume"]).unwrap_or_default();
+        let tipo_volume = match produtos.get(&volume) {
+            Some(p) => {
+                let (codigo, descricao) = (texto(&p["codigoProprio"]), texto(&p["descricao"]));
+                if codigo.is_empty() { descricao } else { format!("{codigo} · {descricao}") }
+            }
+            None => format!("Produto {volume}"),
+        };
+        SituacaoDadosOp::Cadastrado(Box::new(DadosOp {
+            criticidade: inteiro(&d["criticidade"]).unwrap_or_default(),
+            checklist_criticidade: checklist(&d["checklist_criticidade"]),
+            checklist_setup: checklist(&d["checklist_setup"]),
+            fiqi: fiqi(&d["fiqi"]),
+            tipo_volume,
+            qtd_volume: num(&d["qtd_volume"]),
+            atencoes: texto(&d["atencoes"]).replace('\r', ""),
+        }))
+    }
+}
+
+fn lista_de(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+
+/// Texto de várias linhas, sem os `\r` do Windows.
+fn bloco(v: &Value) -> String {
+    texto(v).replace('\r', "")
+}
+
+fn checklist(c: &Value) -> Checklist {
+    Checklist {
+        id: inteiro(&c["id"]).unwrap_or_default(),
+        nome: texto(&c["nome"]),
+        descricao: bloco(&c["descricao"]),
+        criticidades: lista_de(&c["criticidades"]).iter().filter_map(inteiro).collect(),
+        itens: lista_de(&c["itens"])
+            .iter()
+            .map(|i| ItemChecklist {
+                descricao: texto(&i["descricao"]),
+                opcoes: lista_de(&i["opcoes"]).iter().map(texto).filter(|o| !o.is_empty()).collect(),
+            })
+            .collect(),
+        versao: inteiro(&c["versao"]).unwrap_or_default(),
+        atualizado_em: texto(&c["atualizado_em"]),
+        atualizado_por: texto(&c["atualizado_por"]),
+        encontrada: true,
+    }
+}
+
+fn fiqi(f: &Value, produtos: &HashMap<i64, &Value>) -> Fiqi {
+    let ferramentas = lista_de(&f["ferramentas"])
+        .iter()
+        .filter_map(inteiro)
+        .map(|cod| match produtos.get(&cod) {
+            Some(p) => {
+                let (codigo, descricao) = (texto(&p["codigoProprio"]), texto(&p["descricao"]));
+                if codigo.is_empty() { descricao } else { format!("{codigo} · {descricao}") }
+            }
+            None => format!("Produto {cod} (fora do cadastro)"),
+        })
+        .collect();
+    Fiqi {
+        id: inteiro(&f["id"]).unwrap_or_default(),
+        nome: texto(&f["nome"]),
+        operacao: bloco(&f["operacao"]),
+        ferramentas,
+        inspecao: bloco(&f["inspecao"]),
+        observacoes: bloco(&f["observacoes"]),
+        anexos: lista_de(&f["anexos"])
+            .iter()
+            .filter_map(|a| {
+                Some(Anexo {
+                    id: inteiro(&a["id"])?,
+                    nome: texto(&a["nome"]),
+                    tipo: texto(&a["tipo"]),
+                    descricao: texto(&a["descricao"]),
+                })
+            })
+            .collect(),
+        versao: inteiro(&f["versao"]).unwrap_or_default(),
+        atualizado_em: texto(&f["atualizado_em"]),
+        atualizado_por: texto(&f["atualizado_por"]),
+        encontrada: true,
+    }
+}
+
+/// Bytes de um anexo da FIQI, em outra thread.
+pub async fn anexo_async(raiz: String, id: i64) -> Result<Vec<u8>, String> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let r = crate::conexao::get_bytes(&raiz, &format!("/api/panorama/fiqi/anexos/{id}"));
+        let _ = tx.send(r.map_err(|e| format!("{e:#}")));
+    });
+    rx.await.unwrap_or_else(|_| Err("a busca foi interrompida".into()))
 }
 
 // ======================================================== Trello ===
@@ -305,7 +568,15 @@ fn consumo_parcial_global(ops: &[Value], parciais: &Parciais) -> HashMap<i64, f6
 }
 
 /// Monta o painel da injetora `maquina` com os dados já lidos do servidor.
-pub fn montar(lista: &Value, ops: &[Value], produtos: &[Value], parciais: &[Value], maquina: &str) -> Painel {
+/// `cadastros`: `None` = sem os Dados P/ OP.
+pub fn montar(
+    lista: &Value,
+    ops: &[Value],
+    produtos: &[Value],
+    parciais: &[Value],
+    cadastros: Option<&Cadastros>,
+    maquina: &str,
+) -> Painel {
     let produtos: HashMap<i64, &Value> = produtos.iter().filter_map(|p| Some((inteiro(&p["codigo"])?, p))).collect();
     let ops_por_codigo: HashMap<i64, &Value> = ops.iter().filter_map(|o| Some((inteiro(&o["codigo"])?, o))).collect();
     let parciais = parciais_de(parciais);
@@ -313,6 +584,7 @@ pub fn montar(lista: &Value, ops: &[Value], produtos: &[Value], parciais: &[Valu
 
     let mut painel = Painel::default();
     let cartoes = cartoes_da_maquina(lista, maquina);
+    painel.cartoes = cartoes.iter().map(|c| c.to_string()).collect();
     if cartoes.is_empty() {
         painel.avisos.push(format!("Nenhum cartão abaixo de {maquina} na lista \"Em andamento\" do Trello."));
     }
@@ -335,7 +607,13 @@ pub fn montar(lista: &Value, ops: &[Value], produtos: &[Value], parciais: &[Valu
                 .map(|(i, item)| {
                     let quant = num(&item["quant"]);
                     let feito = feito(&parciais, cod_op, i, item);
-                    let cad = inteiro(&item["codProduto"]).and_then(|c| produtos.get(&c));
+                    let cod_produto = inteiro(&item["codProduto"]);
+                    let cad = cod_produto.and_then(|c| produtos.get(&c));
+                    let dados_op = match (cadastros, cod_produto) {
+                        (Some(c), Some(cod)) => c.do_produto(cod, &produtos),
+                        (Some(_), None) => SituacaoDadosOp::SemCadastro,
+                        (None, _) => SituacaoDadosOp::SemBusca,
+                    };
                     let insumos = insumos(item)
                         .iter()
                         .map(|ins| {
@@ -363,12 +641,15 @@ pub fn montar(lista: &Value, ops: &[Value], produtos: &[Value], parciais: &[Valu
                         })
                         .collect();
                     Linha {
+                        cod_produto,
                         codigo_proprio: texto(&item["codigoProprio"]),
                         descricao: texto(&item["descricao"]),
                         peso_un: cad.map_or(0.0, |p| num(&p["pesoLiquido"])),
                         quant,
                         feito,
                         insumos,
+                        dados_op,
+                        volumes: Vec::new(),
                     }
                 })
                 .collect();
@@ -381,6 +662,134 @@ pub fn montar(lista: &Value, ops: &[Value], produtos: &[Value], parciais: &[Valu
         }
     }
     painel
+}
+
+// ========================================================= volumes ===
+
+/// Um volume lançado no realizado parcial (hoje pelo Panorama de Injetados).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Volume {
+    /// Peças no volume.
+    pub quant: f64,
+    /// Quem lançou.
+    pub operador: String,
+    /// "14/12/2026 09:36" (hora local).
+    pub em: String,
+    /// Qualidade já verificou este volume. Ainda não há onde registrar a
+    /// verificação no servidor: por enquanto sempre `false`.
+    pub verificado: bool,
+}
+
+/// Se o volume `n` (1 = primeiro) de `total` previstos passa pela Qualidade.
+/// Primeiro e último sempre; além deles, pela criticidade do produto:
+/// 1 = todos; 2 = 1 sim, 1 não; 3 = 1 sim, 2 não; 4 = 1 sim, 3 não;
+/// 5 = também o do meio. Outra (ou sem cadastro): só primeiro e último.
+pub fn inspecionar(n: usize, total: usize, criticidade: Option<i64>) -> bool {
+    if n == 1 || n == total {
+        return true;
+    }
+    match criticidade {
+        Some(c @ 1..=4) => (n - 1).is_multiple_of(c as usize),
+        Some(5) => n == total.div_ceil(2),
+        _ => false,
+    }
+}
+
+/// Busca os lançamentos de cada OP e põe os volumes em cada linha. Sem eles a
+/// produção continua na tela, com um aviso.
+fn buscar_volumes(raiz: &str, painel: &mut Painel) {
+    for op in &mut painel.ops {
+        let caminho = format!("/api/panorama/parciais/lancamentos?op={}", op.codigo);
+        let lancamentos = match crate::conexao::get_json(raiz, &caminho) {
+            Ok(Value::Array(v)) => v,
+            Ok(_) => {
+                painel.avisos.push(format!("OP {}: o servidor não devolveu a lista de lançamentos.", op.codigo));
+                continue;
+            }
+            Err(e) => {
+                painel.avisos.push(format!("OP {}: não consegui buscar os lançamentos dos volumes: {e:#}", op.codigo));
+                continue;
+            }
+        };
+        let mut por_linha = volumes_de(&lancamentos);
+        for (i, l) in op.itens.iter_mut().enumerate() {
+            if let Some(cod) = l.cod_produto {
+                l.volumes = por_linha.remove(&(i, cod)).unwrap_or_default();
+            }
+        }
+    }
+}
+
+/// Cada lançamento guarda o total da linha naquele momento (ex.: 10 volumes de
+/// 100, depois 31 de 100). Os volumes que aparecem num lançamento são de quem o
+/// fez, na hora dele; se o total diminui (correção), saem os volumes mais novos.
+/// Volumes por (posição da linha, produto), do mais antigo ao mais novo.
+fn volumes_de(lancamentos: &[Value]) -> HashMap<(usize, i64), Vec<Volume>> {
+    // Quantidade por volume como chave (milésimos, para comparar sem erro de f64).
+    let chave = |q: f64| (q * 1000.0).round() as i64;
+    let mut out: HashMap<(usize, i64), Vec<Volume>> = HashMap::new();
+    for l in lancamentos {
+        let (Some(linha), Some(cod)) = (inteiro(&l["linha"]).and_then(|i| usize::try_from(i).ok()), inteiro(&l["cod_produto"]))
+        else {
+            continue;
+        };
+        let atuais = out.entry((linha, cod)).or_default();
+        let operador = [&l["usuario"], &l["maquina"]].into_iter().map(texto).find(|s| !s.is_empty());
+        let novo = |quant| Volume {
+            quant,
+            operador: operador.clone().unwrap_or_else(|| "—".into()),
+            em: data_hora(&texto(&l["em"])),
+            verificado: false,
+        };
+        let realizado = num(&l["realizado"]);
+
+        // O que a linha tem depois do lançamento: (peças por volume, quantos volumes).
+        let mut alvo: Vec<(f64, usize)> = l["grupos"]
+            .as_array()
+            .map(|g| g.iter().map(|g| (num(&g["qtd_volume"]), num(&g["volumes"]).round().max(0.0) as usize)).collect())
+            .unwrap_or_default();
+        if alvo.is_empty() && num(&l["qtd_volume"]) > 0.0 {
+            alvo.push((num(&l["qtd_volume"]), num(&l["volumes"]).round().max(0.0) as usize));
+        }
+        alvo.retain(|&(q, n)| q > 0.0 && n > 0);
+        if alvo.is_empty() {
+            // Sem volumes informados: a diferença do total vira um volume só.
+            let soma: f64 = atuais.iter().map(|v| v.quant).sum();
+            if realizado <= 0.0 || realizado < soma {
+                atuais.clear();
+            }
+            let soma: f64 = atuais.iter().map(|v| v.quant).sum();
+            if realizado > soma {
+                atuais.push(novo(realizado - soma));
+            }
+            continue;
+        }
+        // Tira os volumes a mais (os mais novos primeiro) de cada quantidade.
+        let quer = |q: f64| alvo.iter().filter(|a| chave(a.0) == chave(q)).map(|a| a.1).sum::<usize>();
+        let mut i = atuais.len();
+        while i > 0 {
+            i -= 1;
+            let q = atuais[i].quant;
+            if atuais.iter().filter(|v| chave(v.quant) == chave(q)).count() > quer(q) {
+                atuais.remove(i);
+            }
+        }
+        // E põe os que faltam, deste lançamento.
+        for &(q, n) in &alvo {
+            let tem = atuais.iter().filter(|v| chave(v.quant) == chave(q)).count();
+            for _ in tem..n {
+                atuais.push(novo(q));
+            }
+        }
+    }
+    out
+}
+
+/// "2026-12-14T12:36:11.8Z" → "14/12/2026 09:36" (hora local); se não entender, como veio.
+fn data_hora(s: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .map(|d| d.with_timezone(&chrono::Local).format("%d/%m/%Y %H:%M").to_string())
+        .unwrap_or_else(|_| s.to_string())
 }
 
 // ===================================================== formatação ===
@@ -472,7 +881,7 @@ mod testes {
             json!({"op": 9, "linha": 0, "cod_produto": 2, "realizado": 100}),
             json!({"op": 1390, "linha": 0, "cod_produto": 999, "realizado": 7}),
         ];
-        let p = montar(&lista(), &ops, &produtos, &parciais, "MAQUINA 2");
+        let p = montar(&lista(), &ops, &produtos, &parciais, None, "MAQUINA 2");
 
         assert_eq!(p.ops.iter().map(|o| o.codigo).collect::<Vec<_>>(), [1390]);
         assert_eq!(p.avisos.len(), 2, "OP 1391 fora das abertas e cartão sem OP: {:?}", p.avisos);
@@ -492,12 +901,71 @@ mod testes {
         assert!(mo.mao_de_obra && mo.estoque.is_none());
         assert!((p.horas_total() - 10.0).abs() < 1e-9);
         assert!((p.horas_restantes() - 8.0).abs() < 1e-9);
+        // 200 feitas × 0,01 h/pç.
+        assert!((l.horas_feitas() - 2.0).abs() < 1e-9);
         assert!(p.tem_mo() && p.linhas_sem_mo() == 0);
+        assert_eq!(l.dados_op, SituacaoDadosOp::SemBusca);
+    }
+
+    #[test]
+    fn dados_op_casam_pelo_produto_da_linha() {
+        let ops = [json!({"codigo": 1390, "produtos": [{"codProduto": "1", "quant": 10}, {"codProduto": 3, "quant": 5}]})];
+        let produtos = [json!({"codigo": 99, "codigoProprio": "500", "descricao": "CAIXA"})];
+        let cadastros = Cadastros {
+            dados_op: vec![
+                json!({"produtos": [7], "criticidade": 1, "tipo_volume": 99, "qtd_volume": 1.0}),
+                json!({"produtos": [1, 2], "criticidade": 4, "checklist_criticidade": 2, "checklist_setup": null, "fiqi": 8,
+                    "tipo_volume": 99, "qtd_volume": 600.0, "atencoes": "a\r\nb"}),
+            ],
+            checklists: vec![json!({"id": 2, "nome": "Padrão", "criticidades": [1, 4],
+                "itens": [{"id": 1, "descricao": "Rebarba?", "opcoes": ["Sim", "Não", ""]}]})],
+            fiqi: vec![json!({"id": 5, "nome": "Tampa", "ferramentas": [99, 42], "operacao": "x\r\ny",
+                "anexos": [{"id": 3, "nome": "a.jpg", "tipo": "image/jpeg", "tamanho": 10}]})],
+        };
+        let p = montar(&lista(), &ops, &produtos, &[], Some(&cadastros), "MAQUINA 2");
+        let esperado = DadosOp {
+            criticidade: 4,
+            checklist_criticidade: Some(Checklist {
+                id: 2,
+                nome: "Padrão".into(),
+                criticidades: vec![1, 4],
+                itens: vec![ItemChecklist { descricao: "Rebarba?".into(), opcoes: vec!["Sim".into(), "Não".into()] }],
+                encontrada: true,
+                ..Checklist::default()
+            }),
+            checklist_setup: None,
+            fiqi: Some(Fiqi { id: 8, nome: "nº 8".into(), ..Fiqi::default() }),
+            tipo_volume: "500 · CAIXA".into(),
+            qtd_volume: 600.0,
+            atencoes: "a\nb".into(),
+        };
+        assert_eq!(p.ops[0].itens[0].dados_op, SituacaoDadosOp::Cadastrado(Box::new(esperado)));
+        assert_eq!(p.ops[0].itens[1].dados_op, SituacaoDadosOp::SemCadastro);
+
+        let f = fiqi(&cadastros.fiqi[0], &HashMap::from([(99, &produtos[0])]));
+        assert_eq!(f.ferramentas, ["500 · CAIXA", "Produto 42 (fora do cadastro)"]);
+        assert_eq!(f.operacao, "x\ny");
+        assert!(f.encontrada && f.anexos.len() == 1 && f.anexos[0].eh_imagem());
+    }
+
+    /// Com o servidor no ar: `cargo test -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "precisa do servidor"]
+    fn busca_no_servidor_de_verdade() {
+        dotenvy::dotenv().ok();
+        let raiz = crate::config::url_servidor();
+        for m in carregar(&raiz, None, true).unwrap().maquinas {
+            let p = carregar(&raiz, Some(&m), true).unwrap().painel.unwrap();
+            println!("{m}: avisos {:?}", p.avisos);
+            for (op, l) in p.ops.iter().flat_map(|o| o.itens.iter().map(move |l| (o.codigo, l))) {
+                println!("  OP {op} {}: feito {} volumes {} ({:?})", l.descricao, l.feito, l.volumes.len(), l.volumes.last());
+            }
+        }
     }
 
     #[test]
     fn maquina_sem_cartoes_avisa() {
-        let p = montar(&lista(), &[], &[], &[], "MAQUINA 10");
+        let p = montar(&lista(), &[], &[], &[], None, "MAQUINA 10");
         assert!(p.ops.is_empty() && p.avisos.len() == 1 && !p.tem_mo());
     }
 
@@ -512,5 +980,41 @@ mod testes {
         assert_eq!(duracao(0.5), "30min");
         assert_eq!(data("2026-12-01"), "01/12/2026");
     }
-}
 
+    #[test]
+    fn volumes_saem_das_diferencas_entre_lancamentos() {
+        let l = |linha: i64, volumes: f64, qtd: f64, quem: &str, em: &str| {
+            json!({"op": 1382, "linha": linha, "cod_produto": 80, "em": em, "usuario": quem,
+                "realizado": volumes * qtd, "grupos": [{"volumes": volumes, "qtd_volume": qtd}]})
+        };
+        let lancamentos = [
+            l(0, 2.0, 100.0, "Paulo Lima", "2026-12-08T11:59:35Z"),
+            l(0, 4.0, 100.0, "Joao Rodrigues", "2026-12-09T11:24:25Z"),
+            // Correção: eram 3, não 4 (sai o mais novo).
+            l(0, 3.0, 100.0, "Joao Rodrigues", "2026-12-09T11:30:00Z"),
+            l(1, 1.0, 50.0, "Paulo Lima", "2026-12-10T10:00:00Z"),
+            // Lançamento apagado: realizado 0, sem grupos.
+            json!({"op": 1382, "linha": 1, "cod_produto": 80, "em": "x", "realizado": 0, "grupos": null}),
+        ];
+        let v = volumes_de(&lancamentos);
+        let linha0 = &v[&(0, 80)];
+        let quem: Vec<&str> = linha0.iter().map(|v| v.operador.as_str()).collect();
+        assert_eq!(quem, ["Paulo Lima", "Paulo Lima", "Joao Rodrigues"]);
+        assert!(linha0.iter().all(|v| v.quant == 100.0));
+        assert!(linha0[0].em.starts_with("08/12/2026"), "{}", linha0[0].em);
+        assert!(v[&(1, 80)].is_empty());
+    }
+
+    #[test]
+    fn volumes_para_a_qualidade() {
+        let marcados = |total, c| (1..=total).filter(|&n| inspecionar(n, total, c)).collect::<Vec<_>>();
+        assert_eq!(marcados(5, Some(1)), [1, 2, 3, 4, 5]);
+        assert_eq!(marcados(8, Some(2)), [1, 3, 5, 7, 8]);
+        assert_eq!(marcados(10, Some(3)), [1, 4, 7, 10]);
+        assert_eq!(marcados(10, Some(4)), [1, 5, 9, 10]);
+        assert_eq!(marcados(9, Some(5)), [1, 5, 9]);
+        assert_eq!(marcados(10, Some(5)), [1, 5, 10]);
+        assert_eq!(marcados(10, Some(6)), [1, 10]);
+        assert_eq!(marcados(10, None), [1, 10]);
+    }
+}
