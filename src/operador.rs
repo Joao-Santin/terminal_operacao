@@ -26,7 +26,7 @@ pub async fn buscar_async(raiz: String, tag: String) -> Result<Option<Operador>,
     rx.await.unwrap_or_else(|_| Err("a busca foi interrompida".into()))
 }
 
-fn buscar(raiz: &str, tag: &str) -> Result<Option<Operador>> {
+pub fn buscar(raiz: &str, tag: &str) -> Result<Option<Operador>> {
     let caminho = format!("/api/rh/funcionarios?tag={}", crate::conexao::codificar(tag.trim()));
     let lista = crate::conexao::get_json(raiz, &caminho)?;
     Ok(primeiro(&lista))

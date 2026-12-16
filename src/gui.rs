@@ -22,9 +22,13 @@ use crate::{
     balanca::{self, Ajuste, Evento, Montador, Pedido, Peso},
     conexao::{self, Estado},
     config::{self, TipoTerminal},
+    instrucao::{self, Leitura},
     operador::{self, Operador},
-    producao::{self, Anexo, Checklist, Dados, DadosOp, Fiqi, Insumo, Linha, Painel, SituacaoDadosOp, Volume},
+    palet::{self, FormPalet, Modo, Palet},
+    permissoes::{self, Botao, Cargos, Documento, Funcionario, Permissoes},
+    producao::{self, Anexo, Checklist, Dados, Fiqi, Insumo, Linha, OpMaquina, Painel, SituacaoDadosOp, Volume},
     rfid,
+    setup::{self, Assinatura, Chave, Conteudo, Doc, Formulario, Preenchida, Vol},
 };
 
 /// Fonte do programa, escolhida ao iniciar (a de `config::fonte`).
@@ -130,6 +134,51 @@ fn camada<'a>(painel: container::Container<'a, Message>, posicao: Posicao, fecha
     opaque(mouse_area(fundo).on_press(fechar))
 }
 
+/// Mouse, toque e tamanho da janela (para o menu do volume abrir onde clicou).
+fn evento_tela(e: iced::Event, _: iced::event::Status, _: iced::window::Id) -> Option<Message> {
+    use iced::{Event, mouse, touch, window};
+    match e {
+        Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Message::Cursor(position)),
+        Event::Touch(touch::Event::FingerPressed { position, .. }) => Some(Message::Toque(position)),
+        Event::Window(window::Event::Resized(t)) => Some(Message::Tela(t)),
+        _ => None,
+    }
+}
+
+/// Largura do menu de ações do volume.
+const LARGURA_MENU: f32 = 320.0;
+
+/// Opção do menu (como o menu do botão direito do Windows): liberada = texto
+/// forte e fundo destacado ao passar o mouse; travada = desbotada, sem clique.
+fn opcao_menu<'a>(rotulo: String, dica: String, msg: Option<Message>) -> Element<'a, Message> {
+    let liberada = msg.is_some();
+    let rotulo = text(rotulo).size(15);
+    let rotulo = if liberada { rotulo.font(negrito()) } else { rotulo.style(text::secondary) };
+    let dica = text(dica).size(11).style(text::secondary);
+    button(column![rotulo, dica].spacing(2))
+        .padding([8, 12])
+        .width(Fill)
+        .style(move |t: &Theme, s| {
+            let p = t.extended_palette();
+            let mut estilo = button::Style {
+                background: None,
+                text_color: p.background.base.text,
+                border: Border { radius: 4.0.into(), ..Border::default() },
+                ..button::Style::default()
+            };
+            if liberada && matches!(s, button::Status::Hovered | button::Status::Pressed) {
+                estilo.background = Some(Background::Color(p.primary.weak.color));
+                estilo.text_color = p.primary.weak.text;
+            }
+            if !liberada {
+                estilo.text_color = p.background.strong.color;
+            }
+            estilo
+        })
+        .on_press_maybe(msg)
+        .into()
+}
+
 /// Segundos Unix → "14:03" (com o dia, "27/11 14:03", se não for hoje).
 fn hora(segundos: i64) -> String {
     use chrono::{Local, TimeZone};
@@ -167,6 +216,49 @@ pub fn executar() -> iced::Result {
 enum Aba {
     Inicio,
     Configuracoes,
+}
+
+/// Abas dentro de Configurações.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CfgAba {
+    Geral,
+    Permissoes,
+}
+
+/// Clique num botão com regra, esperando a tag de alguém com um dos cargos.
+#[derive(Debug)]
+struct PedidoPermissao {
+    /// O que o botão faz, para executar quando liberar.
+    msg: Box<Message>,
+    botao: Botao,
+    /// Ids dos cargos que podem usar o botão.
+    cargos: Vec<String>,
+    buscando: bool,
+    /// Última recusa ou erro.
+    aviso: Option<String>,
+}
+
+/// Botão (com possível regra de permissão) que a mensagem representa.
+fn botao_de(m: &Message, historico_aberto: bool) -> Option<Botao> {
+    Some(match m {
+        Message::AbrirDadosOp => Botao::DadosOp,
+        Message::AbrirSetup((Doc::Setup, ..)) => Botao::ChecklistSetup,
+        Message::AbrirSetup((Doc::Fiqi, ..)) => Botao::FiqiOp,
+        Message::AbrirSetup((Doc::Qualidade, ..)) => Botao::VerificarQualidade,
+        Message::AbrirPalet(..) => Botao::FecharPalet,
+        Message::AlternarRetiradas(..) => Botao::Retiradas,
+        Message::AlterarPalet(_) | Message::ApagarPalet(_) => Botao::AlterarRetirada,
+        Message::AbrirChecklist(_) => Botao::Checklist,
+        Message::AbrirImagem(_) | Message::AbrirArquivo(_) => Botao::Anexo,
+        Message::AtualizarProducao => Botao::AtualizarProducao,
+        Message::AlternarInsumos(..) => Botao::Insumos,
+        Message::VolumesLinhas(_) | Message::VolumesColunas(_) => Botao::GradeVolumes,
+        // Só para abrir; fechar é sempre livre.
+        Message::AlternarHistorico if !historico_aberto => Botao::HistoricoOperadores,
+        Message::AlternarTema => Botao::Tema,
+        Message::Injetora(_) => Botao::Injetora,
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -219,6 +311,72 @@ enum Message {
     VolumesColunas(usize),
     /// Janela da tabela "Volumes lançados" do item (OP, posição do item, janela).
     JanelaVolumes(i64, usize, usize),
+    // Permissões dos botões
+    CfgAba(CfgAba),
+    PermissoesCarregadas(Result<Documento, String>),
+    /// Cargos do RH e os funcionários (nomes de quem tem cada cargo).
+    Cargos(Result<(Cargos, Vec<Funcionario>), String>),
+    /// Marca/desmarca o cargo (id) na regra do botão.
+    PermCargo(Botao, String),
+    /// Marca/desmarca o cargo (id) entre os que podem assinar a Checklist Setup.
+    PermAssinante(Doc, String),
+    PermSalvar,
+    PermSalva(Result<Documento, String>),
+    PermDescartar,
+    /// Dono da tag passada para liberar um botão.
+    PermissaoTag(Result<Option<(Operador, Cargos)>, String>),
+    CancelarPermissao,
+    // Documentos assinados de cada OP: Checklist Setup e FIQI (chave = (documento, OP, id))
+    /// Botão CHECKLIST SETUP ou FIQI: preencher/assinar (ou ver, se já concluído).
+    AbrirSetup(Chave),
+    FecharSetup,
+    /// Já concluídas das OPs na tela.
+    Setups(Doc, Result<HashMap<Chave, Preenchida>, String>),
+    /// Resposta do item (posição) da checklist aberta.
+    SetupResposta(usize, String),
+    SetupObs(String),
+    /// Começa (ou cancela) a espera pela tag de quem assina.
+    SetupAssinar,
+    SetupCancelarAssinatura,
+    /// Dono da tag passada para assinar (chave, tag, dono e cargos).
+    SetupAssinante(Chave, String, Result<Option<(Operador, Cargos)>, String>),
+    SetupConcluir,
+    SetupConcluida(Chave, Result<Preenchida, String>),
+    // Instrução de operação lida e assinada pelo operador (OP, CPF)
+    InstrucoesLidas(Result<HashSet<instrucao::Chave>, String>),
+    /// Abre o popup com as OPs que o operador ativo ainda não assinou.
+    AbrirLeitura,
+    /// Fecha o popup (assina depois, pelo botão da barra superior).
+    FecharLeitura,
+    /// Começa (ou cancela) a espera pela tag do operador.
+    LeituraAssinar,
+    LeituraCancelar,
+    LeituraAssinada(Result<HashSet<instrucao::Chave>, String>),
+    // Menu de ações de um volume (clicar na linha da tabela "Volumes lançados")
+    /// Abre o menu do volume da OP onde o mouse está.
+    MenuVolume(i64, Vol),
+    FecharMenu,
+    /// Onde o mouse (ou o dedo) está na janela, para o menu abrir ali.
+    Cursor(iced::Point),
+    /// Tocou a tela (touch) em tal ponto.
+    Toque(iced::Point),
+    /// Tamanho da janela, para o menu não sair dela.
+    Tela(iced::Size),
+    // Palets fechados (volumes retirados da máquina)
+    Palets(Result<Vec<Palet>, String>),
+    /// "Fechar palet" no menu do volume (OP, volume clicado).
+    AbrirPalet(i64, Vol),
+    /// Mostra/esconde a relação de palets do item (OP, posição do item).
+    AlternarRetiradas(i64, usize),
+    AlterarPalet(i64),
+    ApagarPalet(i64),
+    PaletInicio(usize),
+    PaletFim(usize),
+    /// Concluir: pede a tag de quem retira (altera, apaga).
+    PaletConcluir,
+    PaletCancelarTag,
+    FecharFormPalet,
+    PaletEnviado(Result<(), String>),
     // Dados P/ OP (só leitura)
     AbrirDadosOp,
     FecharDadosOp,
@@ -317,6 +475,56 @@ struct App {
     grade_volumes: (usize, usize),
     /// Janela mostrada da tabela "Volumes lançados" de cada item (OP, posição); padrão: a primeira.
     janela_volumes: HashMap<(i64, usize), usize>,
+
+    /// Permissões dos botões como estão no servidor (`None` = ainda não lidas: tudo livre).
+    permissoes: Option<Documento>,
+    erro_permissoes: Option<String>,
+    /// Edição da aba Gerir permissões (vai para o servidor no "Salvar").
+    perm_edicao: Permissoes,
+    /// Cargos do RH e funcionários, para a aba Gerir permissões (`None` = buscando).
+    cargos: Option<Result<(Cargos, Vec<Funcionario>), String>>,
+    status_perm: Option<(bool, String)>,
+    salvando_perm: bool,
+    cfg_aba: CfgAba,
+    /// Senha usada para desbloquear (o servidor pede para gravar as permissões).
+    senha_cfg: Option<String>,
+    /// Botão esperando a tag de quem tem a permissão.
+    pedido_perm: Option<PedidoPermissao>,
+    /// Executando o botão já liberado (não pede a tag de novo).
+    liberando: bool,
+    /// Documentos (Checklist Setup e FIQI) já assinados das OPs na tela.
+    setups: HashMap<Chave, Preenchida>,
+    /// Erro da última busca de cada documento (sem entrada = deu certo).
+    erro_setups: HashMap<Doc, String>,
+    /// Documentos cuja busca já deu certo alguma vez.
+    setups_lidos: HashSet<Doc>,
+    /// Preenchimentos em andamento (ficam se fechar sem concluir).
+    formularios: HashMap<Chave, Formulario>,
+    /// Documento aberto na tela.
+    setup_aberto: Option<Chave>,
+    /// "Concluída e salva", ao ver logo depois de concluir.
+    status_setup: Option<String>,
+    /// Quem já assinou a instrução de operação de qual OP (OP, CPF).
+    instrucoes_lidas: HashSet<instrucao::Chave>,
+    /// `instrucoes_lidas` já veio do servidor alguma vez.
+    instrucoes_lidas_ok: bool,
+    /// Trocou o operador: abrir o popup assim que souber o que ele não assinou.
+    abrir_leitura: bool,
+    /// Popup da instrução de operação para o operador ler e assinar.
+    leitura: Option<Leitura>,
+    /// Menu de ações aberto: (OP, volume, onde abriu).
+    menu: Option<(i64, Vol, iced::Point)>,
+    /// Última posição do mouse na janela.
+    cursor: iced::Point,
+    tela: iced::Size,
+    /// Palets fechados das OPs na tela.
+    palets: Vec<Palet>,
+    /// Itens (OP, posição) com a relação de palets aberta.
+    retiradas_abertas: HashSet<(i64, usize)>,
+    /// Janela de fechar/alterar/apagar palet.
+    form_palet: Option<FormPalet>,
+    /// "Palet fechado e salvo" etc. (some ao abrir outra janela de palet).
+    status_palet: Option<(bool, String)>,
     /// Visão geral dos Dados P/ OP dos produtos em produção.
     dados_op_aberto: bool,
     checklist_aberta: Option<Checklist>,
@@ -420,6 +628,33 @@ impl App {
             insumos_abertos: HashSet::new(),
             grade_volumes: grade_volumes(),
             janela_volumes: HashMap::new(),
+            permissoes: None,
+            erro_permissoes: None,
+            perm_edicao: Permissoes::default(),
+            cargos: None,
+            status_perm: None,
+            salvando_perm: false,
+            cfg_aba: CfgAba::Geral,
+            senha_cfg: None,
+            pedido_perm: None,
+            liberando: false,
+            setups: HashMap::new(),
+            erro_setups: HashMap::new(),
+            setups_lidos: HashSet::new(),
+            formularios: HashMap::new(),
+            setup_aberto: None,
+            status_setup: None,
+            instrucoes_lidas: HashSet::new(),
+            instrucoes_lidas_ok: false,
+            abrir_leitura: false,
+            leitura: None,
+            menu: None,
+            cursor: iced::Point::ORIGIN,
+            tela: iced::Size::new(1280.0, 800.0),
+            palets: Vec::new(),
+            retiradas_abertas: HashSet::new(),
+            form_palet: None,
+            status_palet: None,
             dados_op_aberto: false,
             checklist_aberta: None,
             imagem_aberta: None,
@@ -433,11 +668,595 @@ impl App {
     fn subscription(&self) -> Subscription<Message> {
         let conexao = Subscription::run_with((self.servidor.clone(), self.tipo), conexao::fluxo).map(Message::Conexao);
         // Terminal de Injeção não tem balança (nem abre a porta); tem o leitor RFID.
+        let rfid = || Subscription::run_with(rfid::leitor(), rfid::fluxo).map(Message::Rfid);
+        // Mouse e toque: o menu do volume abre onde clicou.
+        let mouse = || iced::event::listen_with(evento_tela);
         if !self.usa_balanca() {
-            let rfid = Subscription::run_with(rfid::leitor(), rfid::fluxo).map(Message::Rfid);
-            return Subscription::batch([conexao, rfid, Subscription::run(relogio)]);
+            return Subscription::batch([conexao, rfid(), Subscription::run(relogio), mouse()]);
         }
-        Subscription::batch([conexao, Subscription::run_with(self.balanca.clone(), balanca::fluxo).map(Message::Balanca)])
+        let balanca = Subscription::run_with(self.balanca.clone(), balanca::fluxo).map(Message::Balanca);
+        // Nos outros tipos o leitor RFID só fica ligado enquanto alguém precisa passar a tag.
+        let palet = self.form_palet.as_ref().is_some_and(|f| f.esperando_tag);
+        if self.pedido_perm.is_some() || self.esperando_assinatura().is_some() || palet {
+            return Subscription::batch([conexao, balanca, rfid(), mouse()]);
+        }
+        Subscription::batch([conexao, balanca, mouse()])
+    }
+
+    /// O botão tem regra e a mensagem ainda não foi liberada: guarda a mensagem e
+    /// abre o pedido da tag (`None`). Senão devolve a mensagem para seguir.
+    fn pedir_permissao(&mut self, msg: Message) -> Option<Message> {
+        if self.liberando {
+            return Some(msg);
+        }
+        let Some(botao) = botao_de(&msg, self.historico_aberto) else { return Some(msg) };
+        let Some(cargos) = self.permissoes.as_ref().and_then(|d| d.dados.exigidos(botao)) else { return Some(msg) };
+        self.pedido_perm = Some(PedidoPermissao {
+            msg: Box::new(msg),
+            botao,
+            cargos: cargos.to_vec(),
+            buscando: false,
+            aviso: None,
+        });
+        None
+    }
+
+    /// Nomes dos cargos ("Encarregado Injeção ou PPCP"), com o que se sabe do RH.
+    fn nomes_cargos(&self, ids: &[String]) -> String {
+        let nome = |id: &String| match &self.cargos {
+            Some(Ok((c, _))) => c.nome(id),
+            _ => id.clone(),
+        };
+        ids.iter().map(nome).collect::<Vec<_>>().join(" ou ")
+    }
+
+    /// Passaram uma tag com um botão esperando: busca o dono.
+    fn tag_permissao(&mut self, tag: String) -> Task<Message> {
+        let Some(p) = &mut self.pedido_perm else { return Task::none() };
+        if p.buscando {
+            return Task::none();
+        }
+        p.buscando = true;
+        p.aviso = None;
+        Task::perform(permissoes::quem_e_async(self.servidor.clone(), tag), Message::PermissaoTag)
+    }
+
+    /// Dono da tag encontrado (ou não): libera o botão se ele tiver um dos cargos.
+    fn conferir_permissao(&mut self, r: Result<Option<(Operador, Cargos)>, String>) -> Task<Message> {
+        let Some(p) = &self.pedido_perm else { return Task::none() };
+        let exigidos = p.cargos.clone();
+        let aviso = match r {
+            Err(e) => format!("Não consegui identificar a tag: {e}"),
+            Ok(None) => "Tag não registrada no RH.".into(),
+            Ok(Some((o, _))) if !o.ativo => format!("{} está desligado(a).", o.nome),
+            Ok(Some((o, c))) if c.da_pessoa(&o.cpf).iter().any(|x| exigidos.contains(x)) => {
+                let p = self.pedido_perm.take().expect("pedido existe");
+                self.liberando = true;
+                let t = self.update(*p.msg);
+                self.liberando = false;
+                return t;
+            }
+            Ok(Some((o, _))) => format!("{} não tem o cargo {}.", o.nome, self.nomes_cargos(&exigidos)),
+        };
+        if let Some(p) = &mut self.pedido_perm {
+            p.buscando = false;
+            p.aviso = Some(aviso);
+        }
+        Task::none()
+    }
+
+    /// Documento aberto esperando a tag de quem assina.
+    fn esperando_assinatura(&self) -> Option<Chave> {
+        let chave = self.setup_aberto?;
+        self.formularios.get(&chave).filter(|f| f.assinando).map(|_| chave)
+    }
+
+    /// Ids dos cargos que podem assinar o documento.
+    fn assinantes(&self, doc: Doc) -> &[String] {
+        self.permissoes.as_ref().map_or(&[], |d| d.dados.assinantes(doc.regra()))
+    }
+
+    /// Passaram uma tag com um documento esperando a assinatura.
+    fn tag_assinatura(&mut self, chave: Chave, tag: String) -> Task<Message> {
+        let Some(f) = self.formularios.get_mut(&chave) else { return Task::none() };
+        if f.conferindo {
+            return Task::none();
+        }
+        f.conferindo = true;
+        f.aviso = None;
+        let t = tag.clone();
+        Task::perform(permissoes::quem_e_async(self.servidor.clone(), tag), move |r| {
+            Message::SetupAssinante(chave, t.clone(), r)
+        })
+    }
+
+    /// Dono da tag encontrado (ou não): assina se ele tiver um dos cargos.
+    fn conferir_assinante(&mut self, chave: Chave, tag: String, r: Result<Option<(Operador, Cargos)>, String>) {
+        let podem = self.assinantes(chave.0).to_vec();
+        let nomes_podem = self.nomes_cargos(&podem);
+        let Some(f) = self.formularios.get_mut(&chave) else { return };
+        f.conferindo = false;
+        let aviso = match r {
+            Err(e) => format!("Não consegui identificar a tag: {e}"),
+            Ok(None) => "Tag não registrada no RH.".into(),
+            Ok(Some((o, _))) if !o.ativo => format!("{} está desligado(a) e não pode assinar.", o.nome),
+            Ok(Some((o, c))) => {
+                let dele: Vec<String> = c.da_pessoa(&o.cpf).iter().filter(|x| podem.contains(x)).map(|x| c.nome(x)).collect();
+                if dele.is_empty() {
+                    format!("{} não tem cargo para assinar (podem: {nomes_podem}).", o.nome)
+                } else {
+                    f.assinatura = Some(Assinatura {
+                        tag,
+                        nome: o.nome,
+                        cargos: dele.join(", "),
+                        em: chrono::Utc::now().to_rfc3339(),
+                    });
+                    f.assinando = false;
+                    f.aviso = None;
+                    return;
+                }
+            }
+        };
+        f.aviso = Some((true, aviso));
+    }
+
+    /// Busca os documentos (Checklist Setup e FIQI) já assinados das OPs na tela (só Injeção).
+    fn carregar_setups(&self) -> Task<Message> {
+        if self.tipo != Some(TipoTerminal::Injecao) {
+            return Task::none();
+        }
+        let Some(p) = &self.painel else { return Task::none() };
+        let ops: Vec<i64> = p.ops.iter().map(|o| o.codigo).collect();
+        Task::batch(Doc::TODOS.map(|doc| {
+            Task::perform(setup::listar_async(self.servidor.clone(), doc, ops.clone()), move |r| Message::Setups(doc, r))
+        }))
+    }
+
+    /// Volumes verificados, palets e relação aberta do item `linha` da OP.
+    fn extras_linha(&self, op: i64, linha: usize, l: &Linha) -> ExtrasLinha<'_> {
+        ExtrasLinha {
+            verificados: self.verificados(op, linha, l),
+            palets: l.cod_produto.map(|c| self.palets_do_item(op, linha, c)).unwrap_or_default(),
+            retiradas_aberto: self.retiradas_abertas.contains(&(op, linha)),
+        }
+    }
+
+    /// Números dos volumes do item `linha` da OP já verificados pela Qualidade.
+    fn verificados(&self, op: i64, linha: usize, l: &Linha) -> HashSet<usize> {
+        self.setups
+            .keys()
+            .filter_map(|&(doc, o, _, v)| match v {
+                Some(v) if doc == Doc::Qualidade && o == op && v.linha == linha && Some(v.cod_produto) == l.cod_produto => {
+                    Some(v.n)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Menu de ações do volume, aberto onde clicou (sem sair da janela).
+    fn view_menu_volume(&self, op: i64, vol: Vol, onde: iced::Point) -> Element<'_, Message> {
+        let achado = self.painel.as_ref().and_then(|p| p.ops.iter().find(|o| o.codigo == op)).and_then(|o| volume_da_op(o, vol));
+        let mut col = column![].spacing(2);
+        match achado {
+            None => col = col.push(text("Esse volume não está mais na OP.").size(13).style(text::secondary)),
+            Some((l, v)) => {
+                col = col.push(
+                    container(
+                        column![
+                            text(format!("Volume {} · {} pç", vol.n, producao::numero(v.quant, 3))).size(14).font(negrito()),
+                            text(format!("OP {op} · {}", nome_item(l))).size(11).style(text::secondary),
+                        ]
+                        .spacing(2),
+                    )
+                    .padding([6, 12]),
+                );
+                col = col.push(iced::widget::rule::horizontal(1));
+                // Verificação de qualidade: liberada nos volumes que a criticidade manda verificar.
+                let chave = (Doc::Qualidade, op, 0, Some(vol));
+                let verificado = self.setups.contains_key(&chave);
+                let q = qualidade_volume(vol.n, l.volumes_previstos(), l.criticidade(), verificado);
+                let (rotulo, dica, msg) = match q {
+                    Qualidade::Verificado => {
+                        let p = &self.setups[&chave];
+                        (
+                            "✔ Ver verificação de qualidade".to_string(),
+                            format!("Verificado por {} · {}", p.assinado_nome, setup::data_hora(&p.concluido_em)),
+                            Some(Message::AbrirSetup(chave)),
+                        )
+                    }
+                    Qualidade::Verificar => {
+                        let dica = match self.formularios.get(&chave) {
+                            Some(f) if f.assinatura.is_some() => "Assinada · falta concluir",
+                            Some(f) if f.faltam() < f.respostas.len() => "Em preenchimento",
+                            _ => "CheckList Criticidade, FIQI e assinatura",
+                        };
+                        ("Verificação de qualidade".to_string(), dica.to_string(), Some(Message::AbrirSetup(chave)))
+                    }
+                    Qualidade::Dispensado => (
+                        "Verificação de qualidade".to_string(),
+                        match l.criticidade() {
+                            Some(c) => format!("Não precisa neste volume (criticidade {c})"),
+                            None => "Não precisa neste volume (sem criticidade: só 1º e último)".into(),
+                        },
+                        None,
+                    ),
+                };
+                col = col.push(opcao_menu(rotulo, dica, msg));
+
+                // Fechar palet: até este volume (se ele ainda está na máquina).
+                let palets = self.palets_do_item(op, vol.linha, vol.cod_produto);
+                let (dica, msg) = match palets.iter().find(|p| p.contem(vol.n)) {
+                    Some(p) => (format!("Já retirado no palet dos volumes {} a {}", p.volume_inicio, p.volume_fim), None),
+                    None => {
+                        let inicio = palet::inicio_padrao(&palets, vol.n);
+                        let k = vol.n + 1 - inicio;
+                        (
+                            format!("Volumes {inicio} a {} ({k} volume{})", vol.n, if k == 1 { "" } else { "s" }),
+                            Some(Message::AbrirPalet(op, vol)),
+                        )
+                    }
+                };
+                col = col.push(opcao_menu("Fechar palet".into(), dica, msg));
+            }
+        }
+        // Abre à direita e abaixo do clique; perto da borda, vai para dentro.
+        let altura = 190.0;
+        let x = onde.x.min(self.tela.width - LARGURA_MENU - 8.0).max(0.0);
+        let y = onde.y.min(self.tela.height - altura - 8.0).max(0.0);
+        let caixa = container(col).padding(4).width(LARGURA_MENU).style(|t: &Theme| {
+            let p = t.extended_palette();
+            container::Style {
+                background: Some(Background::Color(p.background.base.color)),
+                border: Border { color: p.background.strong.color, width: 1.0, radius: 6.0.into() },
+                shadow: iced::Shadow {
+                    color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+                    offset: iced::Vector::new(2.0, 4.0),
+                    blur_radius: 12.0,
+                },
+                ..container::Style::default()
+            }
+        });
+        let fundo = container(opaque(caixa))
+            .padding(iced::Padding { top: y, left: x, ..iced::Padding::ZERO })
+            .width(Fill)
+            .height(Fill);
+        // Clicar fora (com qualquer botão) fecha, sem escurecer a tela.
+        opaque(mouse_area(fundo).on_press(Message::FecharMenu).on_right_press(Message::FecharMenu))
+    }
+
+    /// Janela de fechar (alterar, apagar) um palet: a faixa de volumes e, no
+    /// CONCLUIR, a tag de quem retira.
+    fn view_form_palet<'a>(&'a self, f: &'a FormPalet) -> Element<'a, Message> {
+        let n = producao::numero;
+        let titulo = match f.modo {
+            Modo::Fechar => "FECHAR PALET",
+            Modo::Alterar(_) => "ALTERAR PALET",
+            Modo::Apagar(_) => "APAGAR PALET",
+        };
+        let mut col = column![
+            row![
+                column![
+                    text(format!("{titulo} · OP {}", f.op)).size(22).font(negrito()),
+                    text(f.produto.as_str()).size(14).style(text::secondary),
+                ]
+                .spacing(2)
+                .width(Fill),
+                button(text("Fechar").size(13))
+                    .padding([6, 14])
+                    .style(button::secondary)
+                    .on_press_maybe((!f.enviando).then_some(Message::FecharFormPalet)),
+            ]
+            .spacing(12)
+            .align_y(Center),
+        ]
+        .spacing(14);
+
+        let (total, quant) = self.faixa_palet(f);
+        let k = f.fim.saturating_sub(f.inicio) + 1;
+        let l = self.linha_da_op(f.op, f.linha);
+        if let Modo::Apagar(_) = f.modo {
+            col = col.push(
+                text(format!(
+                    "Apagar o palet dos volumes {} a {} ({k} volumes · {} pç)? Os volumes voltam a contar como em máquina.",
+                    f.inicio,
+                    f.fim,
+                    n(quant, 3)
+                ))
+                .size(16),
+            );
+        } else {
+            let opcoes: Vec<usize> = (1..=total).collect();
+            let escolha = |rotulo: &'a str, valor: usize, msg: fn(usize) -> Message| {
+                column![
+                    text(rotulo).size(13).style(text::secondary),
+                    pick_list(opcoes.clone(), Some(valor), msg).text_size(18).padding([6, 12]),
+                ]
+                .spacing(4)
+            };
+            col = col.push(
+                row![escolha("Volume inicial", f.inicio, Message::PaletInicio), escolha("Volume final", f.fim, Message::PaletFim)]
+                    .spacing(24),
+            );
+            if matches!(f.modo, Modo::Fechar) {
+                col = col.push(
+                    text("Padrão: do volume depois do último palet fechado (sem nenhum, do primeiro) até o volume escolhido.")
+                        .size(12)
+                        .style(text::secondary),
+                );
+            }
+            col = col.push(text(format!("Retirar: {k} volume(s) · {} pç", n(quant, 3))).size(18).font(negrito()));
+            // Como fica a máquina depois de retirar esta faixa.
+            if let Some(l) = l {
+                let antes = match f.modo {
+                    Modo::Alterar(id) => self.palets.iter().find(|p| p.id == id),
+                    _ => None,
+                };
+                let sai = |x: usize| (f.inicio..=f.fim).contains(&x) || (l.retirados.contains(&x) && !antes.is_some_and(|p| p.contem(x)));
+                let (mut vols, mut pecas) = (0usize, 0.0);
+                for (i, v) in l.volumes.iter().enumerate() {
+                    if !sai(i + 1) {
+                        vols += 1;
+                        pecas += v.quant;
+                    }
+                }
+                col = col.push(
+                    text(format!("Em máquina depois: {vols} volume(s) · {} pç (de {total} lançados)", n(pecas, 3)))
+                        .size(14)
+                        .style(text::warning),
+                );
+            }
+        }
+        if let Some(p) = self.problema_palet(f) {
+            col = col.push(text(p).size(14).style(text::danger));
+        }
+
+        // Rodapé: CONCLUIR pede a tag de quem retira.
+        let acao: Element<'a, Message> = if f.enviando {
+            text("Gravando no servidor...").size(15).style(text::secondary).into()
+        } else if f.esperando_tag {
+            let quem = match f.modo {
+                Modo::Fechar => "do retirador",
+                Modo::Alterar(_) => "de quem está alterando",
+                Modo::Apagar(_) => "de quem está apagando",
+            };
+            let mut c = column![text(format!("Passe a tag (RFID) {quem} no leitor.")).size(18).font(negrito()).style(text::warning)]
+                .spacing(4);
+            if self.rfid.conectado == Some(false) {
+                c = c.push(text("Leitor RFID não encontrado neste computador.").size(13).style(text::warning));
+            }
+            row![
+                c.width(Fill),
+                button(text("Cancelar").size(13)).padding([6, 14]).style(button::secondary).on_press(Message::PaletCancelarTag),
+            ]
+            .spacing(12)
+            .align_y(Center)
+            .into()
+        } else {
+            let (rotulo, estilo): (&str, EstiloBotao) = match f.modo {
+                Modo::Apagar(_) => ("APAGAR", button::danger),
+                _ => ("CONCLUIR", button::success),
+            };
+            button(text(rotulo).size(20).font(negrito()))
+                .padding([12, 32])
+                .style(estilo)
+                .on_press_maybe(self.problema_palet(f).is_none().then_some(Message::PaletConcluir))
+                .into()
+        };
+        col = col.push(container(acao).padding(12).width(Fill).style(container::bordered_box));
+        if let Some(a) = &f.aviso {
+            col = col.push(text(a.as_str()).size(14).style(text::danger));
+        }
+        col.into()
+    }
+
+    /// Busca os palets fechados das OPs na tela.
+    fn carregar_palets(&self) -> Task<Message> {
+        let Some(p) = &self.painel else { return Task::none() };
+        let ops: Vec<i64> = p.ops.iter().map(|o| o.codigo).collect();
+        Task::perform(palet::listar_async(self.servidor.clone(), ops), Message::Palets)
+    }
+
+    /// Marca em cada item os volumes que saíram em palets.
+    fn aplicar_palets(&mut self) {
+        let Some(p) = &mut self.painel else { return };
+        for op in &mut p.ops {
+            for (i, l) in op.itens.iter_mut().enumerate() {
+                let Some(cod) = l.cod_produto else { continue };
+                let doitem: Vec<&Palet> = self.palets.iter().filter(|x| x.do_item(op.codigo, i, cod)).collect();
+                l.retirados = (1..=l.volumes.len()).filter(|n| doitem.iter().any(|x| x.contem(*n))).collect();
+            }
+        }
+    }
+
+    /// Palets do item (OP, posição, produto), do primeiro volume ao último.
+    fn palets_do_item(&self, op: i64, linha: usize, cod_produto: i64) -> Vec<&Palet> {
+        let mut l: Vec<&Palet> = self.palets.iter().filter(|p| p.do_item(op, linha, cod_produto)).collect();
+        l.sort_by_key(|p| p.volume_inicio);
+        l
+    }
+
+    fn linha_da_op(&self, op: i64, linha: usize) -> Option<&Linha> {
+        self.painel.as_ref()?.ops.iter().find(|o| o.codigo == op)?.itens.get(linha)
+    }
+
+    /// "Fechar palet" no volume `vol`: do volume depois do último fechado até ele.
+    fn abrir_palet(&mut self, op: i64, vol: Vol) {
+        let Some(l) = self.linha_da_op(op, vol.linha).filter(|l| l.cod_produto == Some(vol.cod_produto)) else { return };
+        let produto = nome_item(l);
+        let inicio = palet::inicio_padrao(&self.palets_do_item(op, vol.linha, vol.cod_produto), vol.n);
+        self.status_palet = None;
+        self.form_palet = Some(FormPalet {
+            op,
+            linha: vol.linha,
+            cod_produto: vol.cod_produto,
+            produto,
+            modo: Modo::Fechar,
+            inicio: inicio.min(vol.n),
+            fim: vol.n,
+            esperando_tag: false,
+            enviando: false,
+            aviso: None,
+        });
+    }
+
+    /// Alterar (ou apagar) o palet `id`.
+    fn abrir_palet_existente(&mut self, id: i64, apagar: bool) {
+        let Some(p) = self.palets.iter().find(|p| p.id == id) else { return };
+        let produto = self.linha_da_op(p.op, p.linha).map(nome_item).unwrap_or_default();
+        self.status_palet = None;
+        self.form_palet = Some(FormPalet {
+            op: p.op,
+            linha: p.linha,
+            cod_produto: p.cod_produto,
+            produto,
+            modo: if apagar { Modo::Apagar(id) } else { Modo::Alterar(id) },
+            inicio: p.volume_inicio,
+            fim: p.volume_fim,
+            esperando_tag: false,
+            enviando: false,
+            aviso: None,
+        });
+    }
+
+    /// Volumes lançados do item do palet e as peças da faixa.
+    fn faixa_palet(&self, f: &FormPalet) -> (usize, f64) {
+        let Some(l) = self.linha_da_op(f.op, f.linha) else { return (0, 0.0) };
+        let quant = l.volumes.iter().enumerate().filter(|(i, _)| (f.inicio..=f.fim).contains(&(i + 1))).map(|(_, v)| v.quant).sum();
+        (l.volumes.len(), quant)
+    }
+
+    /// O que impede concluir (`None` = pode).
+    fn problema_palet(&self, f: &FormPalet) -> Option<String> {
+        if let Modo::Apagar(_) = f.modo {
+            return None;
+        }
+        let (total, _) = self.faixa_palet(f);
+        if f.inicio < 1 || f.fim < f.inicio {
+            return Some("Escolha o volume inicial e o final.".into());
+        }
+        if f.fim > total {
+            return Some(format!("O item tem {total} volumes lançados: o final não pode passar disso."));
+        }
+        let fora = match f.modo {
+            Modo::Alterar(id) => Some(id),
+            _ => None,
+        };
+        palet::conflito(&self.palets_do_item(f.op, f.linha, f.cod_produto), f.inicio, f.fim, fora).map(|p| {
+            format!(
+                "Os volumes {} a {} já foram retirados em outro palet: um volume não pode ser retirado duas vezes.",
+                p.volume_inicio, p.volume_fim
+            )
+        })
+    }
+
+    /// Passaram a tag com o palet esperando quem retira: grava no servidor.
+    fn tag_palet(&mut self, tag: String) -> Task<Message> {
+        let operador = operador::ativo(&self.turnos).map(|t| (t.nome.clone(), t.cpf.clone()));
+        let Some(f) = &self.form_palet else { return Task::none() };
+        if f.enviando {
+            return Task::none();
+        }
+        let (_, quant) = self.faixa_palet(f);
+        let pedido = f.pedido(&tag, quant, self.injetora.as_deref(), operador.as_ref().map(|(n, c)| (n.as_str(), c.as_str())));
+        let raiz = self.servidor.clone();
+        if let Some(f) = &mut self.form_palet {
+            f.enviando = true;
+            f.aviso = None;
+        }
+        Task::perform(palet::enviar_async(raiz, pedido), Message::PaletEnviado)
+    }
+
+    /// Busca quem já assinou a instrução de operação das OPs na tela (só Injeção).
+    fn carregar_lidas(&self) -> Task<Message> {
+        if self.tipo != Some(TipoTerminal::Injecao) {
+            return Task::none();
+        }
+        let Some(p) = &self.painel else { return Task::none() };
+        let ops: Vec<i64> = p.ops.iter().map(|o| o.codigo).collect();
+        Task::perform(instrucao::listar_async(self.servidor.clone(), ops), Message::InstrucoesLidas)
+    }
+
+    /// OPs na tela com FIQI cuja instrução o operador ativo ainda não assinou
+    /// (`None` = não há, ou ainda não se sabe).
+    fn leitura_pendente(&self) -> Option<Leitura> {
+        if self.tipo != Some(TipoTerminal::Injecao) || !self.instrucoes_lidas_ok {
+            return None;
+        }
+        let t = operador::ativo(&self.turnos)?;
+        let cpf = instrucao::so_digitos(&t.cpf);
+        let ops: Vec<(i64, Vec<(i64, i64)>)> = self
+            .painel
+            .as_ref()?
+            .ops
+            .iter()
+            .filter(|o| !self.instrucoes_lidas.contains(&(o.codigo, cpf.clone())))
+            .map(|o| (o.codigo, fiqis_da_op(o).iter().filter(|f| f.encontrada).map(|f| (f.id, f.versao)).collect::<Vec<_>>()))
+            .filter(|(_, fiqis)| !fiqis.is_empty())
+            .collect();
+        (!ops.is_empty() && !cpf.is_empty()).then(|| Leitura {
+            nome: t.nome.clone(),
+            cpf,
+            ops,
+            assinando: false,
+            enviando: false,
+            aviso: None,
+        })
+    }
+
+    /// Abre o popup da instrução (se houver o que assinar) e busca as fotos.
+    fn abrir_leitura(&mut self) -> Task<Message> {
+        self.leitura = self.leitura_pendente();
+        if self.leitura.is_some() { self.carregar_anexos() } else { Task::none() }
+    }
+
+    /// Passaram a tag com o popup esperando a assinatura do operador: o servidor
+    /// confere que a tag é do próprio operador e grava.
+    fn tag_leitura(&mut self, tag: String) -> Task<Message> {
+        let injetora = self.injetora.clone();
+        let Some(l) = &mut self.leitura else { return Task::none() };
+        if l.enviando {
+            return Task::none();
+        }
+        l.enviando = true;
+        l.aviso = None;
+        let corpo = l.corpo(&tag, injetora.as_deref());
+        Task::perform(instrucao::assinar_async(self.servidor.clone(), corpo), Message::LeituraAssinada)
+    }
+
+    /// Abre o documento: o já assinado (só ver) ou o preenchimento.
+    fn abrir_setup(&mut self, chave: Chave) -> Task<Message> {
+        let (doc, op, id, vol) = chave;
+        self.setup_aberto = Some(chave);
+        self.status_setup = None;
+        let carregar_cargos = !matches!(self.cargos, Some(Ok(_)));
+        if !self.setups.contains_key(&chave) {
+            let atual = self.painel.as_ref().and_then(|p| p.ops.iter().find(|o| o.codigo == op)).and_then(|o| {
+                conteudo_da_op(o, doc, id, vol)
+            });
+            match (atual, self.formularios.get_mut(&chave)) {
+                // A Qualidade mudou o documento: começa de novo com o novo.
+                (Some(c), Some(f)) if f.mudou_na_qualidade(&c) => {
+                    *f = Formulario::novo(op, c);
+                    f.aviso = Some((true, "Foi alterado pela Qualidade: confira e assine de novo.".into()));
+                }
+                (Some(c), None) => {
+                    self.formularios.insert(chave, Formulario::novo(op, c));
+                }
+                _ => {}
+            }
+        }
+        let cargos = if carregar_cargos { self.carregar_cargos() } else { Task::none() };
+        // A FIQI mostra as fotos: busca as que ainda não estão na memória.
+        if doc == Doc::Setup { cargos } else { Task::batch([cargos, self.carregar_anexos()]) }
+    }
+
+    fn carregar_cargos(&self) -> Task<Message> {
+        Task::perform(permissoes::cargos_async(self.servidor.clone()), Message::Cargos)
+    }
+
+    fn carregar_permissoes(&self) -> Task<Message> {
+        Task::perform(permissoes::carregar_async(self.servidor.clone()), Message::PermissoesCarregadas)
     }
 
     fn usa_balanca(&self) -> bool {
@@ -449,6 +1268,12 @@ impl App {
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
+        // Escolheu uma ação do menu do volume: o menu fecha (mesmo se pedir a tag).
+        if matches!(msg, Message::AbrirSetup(_) | Message::AbrirPalet(..)) {
+            self.menu = None;
+        }
+        // Botão com regra de permissão: só depois da tag de quem pode.
+        let Some(msg) = self.pedir_permissao(msg) else { return Task::none() };
         match msg {
             Message::Aba(aba) => {
                 self.aba = aba;
@@ -463,7 +1288,10 @@ impl App {
             Message::Conexao(Estado::Conectado) => {
                 self.conectado = true;
                 self.erro_conexao = None;
+                // Os cargos servem para mostrar os nomes nos pedidos de tag.
+                return Task::batch([self.carregar_permissoes(), self.carregar_cargos()]);
             }
+            Message::Conexao(Estado::Permissoes) => return self.carregar_permissoes(),
             Message::Conexao(Estado::Desconectado(e)) => {
                 self.conectado = false;
                 self.erro_conexao = Some(e);
@@ -486,10 +1314,12 @@ impl App {
                         self.maquinas = d.maquinas;
                         self.painel = d.painel;
                         self.erro_producao = None;
-                        // A visão dos Dados P/ OP aberta acompanha a produção que chegou.
-                        if self.dados_op_aberto {
-                            return self.carregar_anexos();
-                        }
+                        let setups = self.carregar_setups();
+                        // As fotos das FIQIs ficam na tela inicial (ao lado de cada item): busca as que faltam.
+                        self.aplicar_palets();
+                        let lidas = self.carregar_lidas();
+                        let palets = self.carregar_palets();
+                        return Task::batch([setups, lidas, palets, self.carregar_anexos()]);
                     }
                     // Mantém o que já estava na tela; só avisa.
                     Err(e) => self.erro_producao = Some(e),
@@ -497,6 +1327,10 @@ impl App {
             }
             Message::Producao(..) => {}
             Message::Rfid(evento) => {
+                let usa_balanca = self.usa_balanca();
+                let assinando = self.esperando_assinatura();
+                let lendo = self.leitura.as_ref().is_some_and(|l| l.assinando);
+                let paletando = self.form_palet.as_ref().is_some_and(|f| f.esperando_tag);
                 let r = &mut self.rfid;
                 match evento {
                     rfid::Evento::Leitor(c) => {
@@ -504,6 +1338,18 @@ impl App {
                         r.erro = None;
                     }
                     rfid::Evento::Erro(e) => r.erro = Some(e),
+                    // Um botão está esperando a tag: ela é só para liberar (não troca o operador).
+                    rfid::Evento::Tag(tag) if self.pedido_perm.is_some() => return self.tag_permissao(tag),
+                    // A Checklist Setup está esperando a assinatura (também não troca o operador).
+                    rfid::Evento::Tag(tag) if assinando.is_some() => {
+                        return self.tag_assinatura(assinando.expect("conferido"), tag);
+                    }
+                    // Quem retira o palet se identificando (não troca o operador).
+                    rfid::Evento::Tag(tag) if paletando => return self.tag_palet(tag),
+                    // O operador assinando que leu a instrução de operação (não troca o operador).
+                    rfid::Evento::Tag(tag) if lendo => return self.tag_leitura(tag),
+                    // Fora da Injeção o leitor só serve para liberar botões.
+                    rfid::Evento::Tag(_) if usa_balanca => {}
                     rfid::Evento::Tag(tag) => {
                         r.total += 1;
                         let n = r.total;
@@ -519,10 +1365,12 @@ impl App {
                 }
             }
             Message::Operador(n, d) => {
+                let mut trocou = false;
                 if let Some(l) = self.rfid.tags.iter_mut().find(|l| l.n == n) {
                     if let Ok(Some(o)) = &d
                         && operador::registrar(&mut self.turnos, o, l.em)
                     {
+                        trocou = true;
                         self.erro_turnos =
                             operador::salvar_turnos(&self.turnos).err().map(|e| format!("Histórico não salvo: {e:#}"));
                     }
@@ -532,6 +1380,137 @@ impl App {
                         Err(e) => Dono::Erro(e),
                     };
                 }
+                // Novo operador: mostra a instrução das OPs em que ele ainda não trabalhou
+                // (confere no servidor antes, pode ter assinado em outro terminal).
+                if trocou {
+                    self.leitura = None;
+                    self.abrir_leitura = true;
+                    return self.carregar_lidas();
+                }
+            }
+            Message::InstrucoesLidas(Ok(lidas)) => {
+                self.instrucoes_lidas = lidas;
+                self.instrucoes_lidas_ok = true;
+                if std::mem::take(&mut self.abrir_leitura) {
+                    return self.abrir_leitura();
+                }
+                // Assinou em outro terminal (ou as OPs mudaram): fecha se não há mais o que assinar.
+                if self.leitura.as_ref().is_some_and(|l| !l.enviando) && self.leitura_pendente().is_none() {
+                    self.leitura = None;
+                }
+            }
+            // Sem saber o que já foi assinado, o popup espera a próxima busca.
+            Message::InstrucoesLidas(Err(_)) => {}
+            Message::AbrirLeitura => return self.abrir_leitura(),
+            Message::FecharLeitura => {
+                if !self.leitura.as_ref().is_some_and(|l| l.enviando) {
+                    self.leitura = None;
+                }
+            }
+            Message::LeituraAssinar => {
+                if let Some(l) = &mut self.leitura {
+                    l.assinando = true;
+                    l.aviso = None;
+                }
+            }
+            Message::LeituraCancelar => {
+                if let Some(l) = self.leitura.as_mut().filter(|l| !l.enviando) {
+                    l.assinando = false;
+                    l.aviso = None;
+                }
+            }
+            Message::LeituraAssinada(Ok(lidas)) => {
+                self.instrucoes_lidas.extend(lidas);
+                self.leitura = None;
+            }
+            // Continua esperando a tag (ex.: passou a tag de outra pessoa).
+            Message::LeituraAssinada(Err(e)) => {
+                if let Some(l) = &mut self.leitura {
+                    l.enviando = false;
+                    l.aviso = Some(e);
+                }
+            }
+            Message::MenuVolume(op, vol) => self.menu = Some((op, vol, self.cursor)),
+            Message::FecharMenu => self.menu = None,
+            Message::Cursor(p) => self.cursor = p,
+            Message::Toque(p) => {
+                // O toque pode chegar depois do clique na linha: o menu que acabou de abrir vai para onde tocou.
+                if let Some(m) = self.menu.as_mut().filter(|m| m.2 == self.cursor) {
+                    m.2 = p;
+                }
+                self.cursor = p;
+            }
+            Message::Tela(t) => self.tela = t,
+            Message::Palets(Ok(lista)) => {
+                self.palets = lista;
+                self.aplicar_palets();
+            }
+            Message::Palets(Err(e)) => self.status_palet = Some((true, format!("Não consegui buscar os palets fechados: {e}"))),
+            Message::AbrirPalet(op, vol) => self.abrir_palet(op, vol),
+            Message::AlternarRetiradas(op, i) => {
+                if !self.retiradas_abertas.remove(&(op, i)) {
+                    self.retiradas_abertas.insert((op, i));
+                }
+            }
+            Message::AlterarPalet(id) => self.abrir_palet_existente(id, false),
+            Message::ApagarPalet(id) => self.abrir_palet_existente(id, true),
+            Message::PaletInicio(n) => {
+                if let Some(f) = self.form_palet.as_mut().filter(|f| !f.enviando) {
+                    f.inicio = n;
+                    f.fim = f.fim.max(n);
+                    f.esperando_tag = false;
+                    f.aviso = None;
+                }
+            }
+            Message::PaletFim(n) => {
+                if let Some(f) = self.form_palet.as_mut().filter(|f| !f.enviando) {
+                    f.fim = n;
+                    f.inicio = f.inicio.min(n);
+                    f.esperando_tag = false;
+                    f.aviso = None;
+                }
+            }
+            Message::PaletConcluir => {
+                let erro = self.form_palet.as_ref().and_then(|f| self.problema_palet(f));
+                if let Some(f) = self.form_palet.as_mut().filter(|f| !f.enviando) {
+                    match erro {
+                        Some(e) => f.aviso = Some(e),
+                        None => {
+                            f.esperando_tag = true;
+                            f.aviso = None;
+                        }
+                    }
+                }
+            }
+            Message::PaletCancelarTag => {
+                if let Some(f) = self.form_palet.as_mut().filter(|f| !f.enviando) {
+                    f.esperando_tag = false;
+                }
+            }
+            Message::FecharFormPalet => {
+                if !self.form_palet.as_ref().is_some_and(|f| f.enviando) {
+                    self.form_palet = None;
+                }
+            }
+            Message::PaletEnviado(Ok(())) => {
+                if let Some(f) = self.form_palet.take() {
+                    let feito = match f.modo {
+                        Modo::Fechar => format!("Palet fechado: volumes {} a {}.", f.inicio, f.fim),
+                        Modo::Alterar(_) => format!("Palet alterado: volumes {} a {}.", f.inicio, f.fim),
+                        Modo::Apagar(_) => "Palet apagado: os volumes voltaram para em máquina.".to_string(),
+                    };
+                    self.status_palet = Some((false, feito));
+                }
+                return self.carregar_palets();
+            }
+            // Corrige a faixa (ou passa a tag de novo) e conclui outra vez.
+            Message::PaletEnviado(Err(e)) => {
+                if let Some(f) = &mut self.form_palet {
+                    f.enviando = false;
+                    f.esperando_tag = false;
+                    f.aviso = Some(e);
+                }
+                return self.carregar_palets();
             }
             Message::AlternarHistorico => self.historico_aberto = !self.historico_aberto,
             Message::FecharHistorico => self.historico_aberto = false,
@@ -551,6 +1530,152 @@ impl App {
             Message::VolumesColunas(n) => self.salvar_grade_volumes((self.grade_volumes.0, n)),
             Message::JanelaVolumes(op, i, janela) => {
                 self.janela_volumes.insert((op, i), janela);
+            }
+            Message::CfgAba(a) => {
+                self.cfg_aba = a;
+                // Os cargos do RH são buscados ao abrir a aba (podem ter mudado).
+                if a == CfgAba::Permissoes && self.desbloqueado {
+                    self.cargos = None;
+                    return Task::batch([self.carregar_permissoes(), self.carregar_cargos()]);
+                }
+            }
+            Message::PermissoesCarregadas(Ok(d)) => {
+                self.erro_permissoes = None;
+                let antes = self.permissoes.as_ref().map(|d| d.dados.clone()).unwrap_or_default();
+                // Sem mudança por fazer, a edição acompanha o servidor.
+                if self.perm_edicao == antes {
+                    self.perm_edicao = d.dados.clone();
+                } else if antes != d.dados {
+                    self.status_perm = Some((
+                        true,
+                        "As permissões foram alteradas em outro terminal; descarte para ver as novas.".into(),
+                    ));
+                }
+                self.permissoes = Some(d);
+            }
+            Message::PermissoesCarregadas(Err(e)) => self.erro_permissoes = Some(e),
+            Message::Cargos(r) => self.cargos = Some(r),
+            // Daqui para baixo só com as Configurações desbloqueadas.
+            _ if !self.desbloqueado
+                && matches!(
+                    msg,
+                    Message::PermCargo(..) | Message::PermAssinante(..) | Message::PermSalvar | Message::PermDescartar
+                ) => {}
+            Message::PermCargo(b, cargo) => self.perm_edicao.alternar(b, &cargo),
+            Message::PermAssinante(doc, cargo) => self.perm_edicao.alternar_assinante(doc.regra(), &cargo),
+            Message::PermDescartar => {
+                self.perm_edicao = self.permissoes.as_ref().map(|d| d.dados.clone()).unwrap_or_default();
+                self.status_perm = None;
+                return self.carregar_permissoes();
+            }
+            Message::PermSalvar => {
+                let Some(senha) = self.senha_cfg.clone() else {
+                    self.status_perm = Some((true, "Bloqueie e entre de novo com a senha para salvar.".into()));
+                    return Task::none();
+                };
+                if self.salvando_perm {
+                    return Task::none();
+                }
+                self.salvando_perm = true;
+                self.status_perm = None;
+                let versao = self.permissoes.as_ref().map_or(0, |d| d.versao);
+                return Task::perform(
+                    permissoes::gravar_async(self.servidor.clone(), senha, versao, self.perm_edicao.clone()),
+                    Message::PermSalva,
+                );
+            }
+            Message::PermSalva(r) => {
+                self.salvando_perm = false;
+                match r {
+                    Ok(d) => {
+                        self.perm_edicao = d.dados.clone();
+                        self.permissoes = Some(d);
+                        self.status_perm = Some((false, "Permissões salvas (valem em todos os terminais).".into()));
+                    }
+                    Err(e) => self.status_perm = Some((true, format!("Não salvei: {e}"))),
+                }
+            }
+            Message::PermissaoTag(r) => return self.conferir_permissao(r),
+            Message::CancelarPermissao => self.pedido_perm = None,
+            Message::AbrirSetup(chave) => return self.abrir_setup(chave),
+            Message::FecharSetup => {
+                // O preenchimento fica guardado; só para de esperar a tag.
+                if let Some(f) = self.setup_aberto.take().and_then(|c| self.formularios.get_mut(&c)) {
+                    f.assinando = false;
+                }
+                self.status_setup = None;
+            }
+            Message::Setups(doc, Ok(s)) => {
+                self.setups_lidos.insert(doc);
+                self.erro_setups.remove(&doc);
+                // Assinado (talvez em outro terminal): o rascunho daqui não serve mais.
+                self.formularios.retain(|c, _| !s.contains_key(c));
+                self.setups.retain(|c, _| c.0 != doc);
+                self.setups.extend(s);
+            }
+            Message::Setups(doc, Err(e)) => {
+                self.erro_setups.insert(doc, e);
+            }
+            Message::SetupResposta(item, resposta) => {
+                if let Some(f) = self.setup_aberto.and_then(|c| self.formularios.get_mut(&c)) {
+                    f.responder(item, resposta);
+                }
+            }
+            Message::SetupObs(texto) => {
+                if let Some(f) = self.setup_aberto.and_then(|c| self.formularios.get_mut(&c)) {
+                    f.observar(texto);
+                }
+            }
+            Message::SetupAssinar => {
+                let pode = self.setup_aberto.is_some_and(|c| !self.assinantes(c.0).is_empty());
+                if let Some(f) = self.setup_aberto.and_then(|c| self.formularios.get_mut(&c))
+                    && pode
+                    && f.faltam() == 0
+                {
+                    // "Trocar assinatura": a anterior sai.
+                    f.assinatura = None;
+                    f.assinando = true;
+                    f.aviso = None;
+                }
+            }
+            Message::SetupCancelarAssinatura => {
+                if let Some(f) = self.setup_aberto.and_then(|c| self.formularios.get_mut(&c)) {
+                    f.assinando = false;
+                }
+            }
+            Message::SetupAssinante(chave, tag, r) => self.conferir_assinante(chave, tag, r),
+            Message::SetupConcluir => {
+                let Some(chave) = self.setup_aberto else { return Task::none() };
+                let operador = operador::ativo(&self.turnos).map(|t| (t.nome.clone(), t.cpf.clone()));
+                let injetora = self.injetora.clone();
+                let Some(f) = self.formularios.get_mut(&chave) else { return Task::none() };
+                if !f.pode_concluir() {
+                    return Task::none();
+                }
+                let Some(corpo) = f.corpo(injetora.as_deref(), operador.as_ref().map(|(n, c)| (n.as_str(), c.as_str())))
+                else {
+                    return Task::none();
+                };
+                f.salvando = true;
+                f.aviso = None;
+                return Task::perform(setup::concluir_async(self.servidor.clone(), chave.0, corpo), move |r| {
+                    Message::SetupConcluida(chave, r)
+                });
+            }
+            Message::SetupConcluida(chave, Ok(p)) => {
+                self.formularios.remove(&chave);
+                self.setups.insert(chave, p);
+                if self.setup_aberto == Some(chave) {
+                    self.status_setup = Some(format!("{} assinada e salva no servidor.", chave.0.titulo()));
+                }
+            }
+            Message::SetupConcluida(chave, Err(e)) => {
+                if let Some(f) = self.formularios.get_mut(&chave) {
+                    f.salvando = false;
+                    f.aviso = Some((true, format!("Não salvei: {e}")));
+                }
+                // Talvez outro terminal tenha concluído antes: confere.
+                return self.carregar_setups();
             }
             Message::AbrirDadosOp => {
                 self.dados_op_aberto = true;
@@ -598,11 +1723,12 @@ impl App {
             }
             Message::SenhaConferida(r) => {
                 self.conferindo_senha = false;
-                self.senha.clear();
+                let digitada = std::mem::take(&mut self.senha);
                 match r {
                     Ok(true) => {
                         self.desbloqueado = true;
                         self.erro_senha = None;
+                        self.senha_cfg = Some(digitada);
                     }
                     Ok(false) => {
                         self.erro_senha = Some("Senha incorreta.".into());
@@ -777,6 +1903,11 @@ impl App {
     }
 
     fn bloquear(&mut self) {
+        self.senha_cfg = None;
+        self.cfg_aba = CfgAba::Geral;
+        self.status_perm = None;
+        // Edição não salva é descartada.
+        self.perm_edicao = self.permissoes.as_ref().map(|d| d.dados.clone()).unwrap_or_default();
         self.desbloqueado = false;
         self.senha.clear();
         self.erro_senha = None;
@@ -889,11 +2020,29 @@ impl App {
             let p = painel(self.view_dados_op_geral()).width(Fill).height(Fill).max_width(1400);
             camadas.push(camada(p, Posicao::Cheia, Message::FecharDadosOp));
         }
+        // Antes da foto ampliada: clicar numa foto da instrução abre por cima.
+        if let Some(l) = &self.leitura {
+            let p = painel(self.view_leitura(l)).width(Fill).height(Fill).max_width(1400);
+            camadas.push(camada(p, Posicao::Cheia, Message::FecharLeitura));
+        }
         if let Some(c) = &self.checklist_aberta {
             camadas.push(camada(painel(view_checklist(c)).width(760).max_height(760), Posicao::Centro, Message::FecharChecklist));
         }
         if let Some(a) = &self.imagem_aberta {
             camadas.push(camada(painel(self.view_imagem(a)).width(Fill).height(Fill), Posicao::Cheia, Message::FecharImagem));
+        }
+        if let Some((op, vol, onde)) = self.menu {
+            camadas.push(self.view_menu_volume(op, vol, onde));
+        }
+        if let Some(f) = &self.form_palet {
+            camadas.push(camada(painel(self.view_form_palet(f)).width(680), Posicao::Centro, Message::FecharFormPalet));
+        }
+        if let Some(chave) = self.setup_aberto {
+            let p = painel(self.view_setup(chave)).width(Fill).height(Fill).max_width(1100);
+            camadas.push(camada(p, Posicao::Cheia, Message::FecharSetup));
+        }
+        if let Some(p) = &self.pedido_perm {
+            camadas.push(camada(painel(self.view_pedido_permissao(p)).width(520), Posicao::Centro, Message::CancelarPermissao));
         }
         if camadas.len() == 1 {
             return camadas.remove(0);
@@ -1037,13 +2186,79 @@ impl App {
         .spacing(2)
         .align_x(Center);
         let estilo_botao: EstiloBotao = if self.historico_aberto { button::secondary } else { button::text };
-        Some(
-            button(conteudo)
-                .padding([4, 16])
-                .style(estilo_botao)
-                .on_press(Message::AlternarHistorico)
-                .into(),
-        )
+        let operador = button(conteudo).padding([4, 16]).style(estilo_botao).on_press(Message::AlternarHistorico);
+        // Fechou o popup sem assinar: lembra aqui até assinar.
+        let pendente = (self.leitura.is_none() && self.leitura_pendente().is_some()).then(|| {
+            button(text("ASSINAR INSTRUÇÃO").size(13).font(negrito()))
+                .padding([8, 12])
+                .style(button::danger)
+                .on_press(Message::AbrirLeitura)
+        });
+        Some(row![operador].push(pendente).spacing(8).align_y(Center).into())
+    }
+
+    /// Popup para o operador que entrou numa OP em que ainda não trabalhou: a
+    /// instrução de operação e as fotos das FIQIs de cada OP e, no final, a
+    /// assinatura com a tag dele.
+    fn view_leitura<'a>(&'a self, l: &'a Leitura) -> Element<'a, Message> {
+        let topo = row![
+            column![
+                text("Instrução de operação").size(22).font(negrito()),
+                text(format!(
+                    "Operador: {}. Leia a instrução de operação e veja as fotos de cada OP; no final, assine.",
+                    l.nome.to_uppercase()
+                ))
+                .size(14)
+                .style(text::secondary),
+            ]
+            .spacing(4)
+            .width(Fill),
+            button(text("Assinar depois").size(13))
+                .padding([6, 14])
+                .style(button::secondary)
+                .on_press_maybe((!l.enviando).then_some(Message::FecharLeitura)),
+        ]
+        .spacing(12)
+        .align_y(Center);
+
+        let mut corpo = column![].spacing(16).padding(iced::Padding { right: 12.0, ..iced::Padding::ZERO });
+        let ops = self.painel.as_ref().map(|p| p.ops.as_slice()).unwrap_or_default();
+        for (codigo, _) in &l.ops {
+            let Some(op) = ops.iter().find(|o| o.codigo == *codigo) else { continue };
+            let linhas: Vec<&Linha> = op.itens.iter().collect();
+            corpo = corpo.push(
+                column![text(format!("OP {codigo}")).size(18).font(negrito()), self.view_fiqi_operador(&linhas)].spacing(6),
+            );
+        }
+
+        // No final de tudo: a declaração e a assinatura.
+        let acao: Element<'a, Message> = if l.enviando {
+            text("Gravando a assinatura...").size(15).style(text::secondary).into()
+        } else if l.assinando {
+            row![
+                text(format!("Passe a tag (RFID) de {} no leitor para assinar.", l.nome)).size(16).font(negrito()).style(text::warning),
+                button(text("Cancelar").size(13)).padding([6, 14]).style(button::secondary).on_press(Message::LeituraCancelar),
+            ]
+            .spacing(12)
+            .align_y(Center)
+            .into()
+        } else {
+            button(text("Assinar").size(18).font(negrito()))
+                .padding([10, 32])
+                .style(button::success)
+                .on_press(Message::LeituraAssinar)
+                .into()
+        };
+        let mut fim = column![text("Concordo E Assino que Li A instrução de Operação e Fotos").size(18).font(negrito()), acao]
+            .spacing(10)
+            .align_x(Center)
+            .width(Fill);
+        if let Some(a) = &l.aviso {
+            fim = fim.push(text(a.as_str()).size(14).style(text::danger));
+        }
+        corpo = corpo.push(container(fim).padding(16).width(Fill).style(container::bordered_box));
+
+        column![topo, scrollable(corpo).spacing(8).height(Fill)].spacing(14).into()
     }
 
     /// Histórico de operadores: quem ficou ativo, de quando a quando e por quanto tempo.
@@ -1164,8 +2379,13 @@ impl App {
         container(col).padding(20).width(Fill).style(container::rounded_box).into()
     }
 
-    fn view_painel<'a>(&self, p: &'a Painel) -> Column<'a, Message> {
+    fn view_painel<'a>(&'a self, p: &'a Painel) -> Column<'a, Message> {
         let mut col = column![].spacing(14);
+        // Resultado do último palet fechado/alterado/apagado.
+        if let Some((erro, msg)) = &self.status_palet {
+            let estilo: EstiloTexto = if *erro { text::danger } else { text::success };
+            col = col.push(text(msg.as_str()).size(15).font(negrito()).style(estilo));
+        }
         if !p.ops.is_empty() {
             let tempo: Element<'a, Message> = if p.tem_mo() {
                 let mut r = row![
@@ -1209,9 +2429,10 @@ impl App {
             let titulo = row![ident, iced::widget::Row::with_children(abas).spacing(8).width(Fill).wrap()]
                 .spacing(20)
                 .align_y(Center);
+            let injecao = self.tipo == Some(TipoTerminal::Injecao);
             let mut c = column![titulo].spacing(12);
             // Na Injeção os títulos dos cartões já estão no cabeçalho da produção.
-            if self.tipo != Some(TipoTerminal::Injecao) {
+            if !injecao {
                 c = c.push(text(op.cartao.as_str()).size(12).style(text::secondary));
             }
             let mostrados: Vec<(usize, &Linha)> =
@@ -1222,14 +2443,374 @@ impl App {
             let por_item = linhas.len() > 1;
             for (i, l) in mostrados {
                 let aberto = self.insumos_abertos.contains(&(op.codigo, i));
-                c = c.push(view_linha(l, por_item, (op.codigo, i), aberto, self.grade_volumes, self.janela_volumes.get(&(op.codigo, i)).copied().unwrap_or(0)));
+                c = c.push(view_linha(l, por_item, (op.codigo, i), aberto, self.grade_volumes, self.janela_volumes.get(&(op.codigo, i)).copied().unwrap_or(0), self.extras_linha(op.codigo, i, l)));
             }
-            col = col.push(container(c).padding(14).width(Fill).style(container::bordered_box));
+            // Na Injeção, à direita: CHECKLIST SETUP, CHECKLIST CRITICIDADE (só ver) e FIQI lado a lado e, colada
+            // embaixo, a instrução de operação e as fotos da FIQI (para o operador).
+            let bloco: Element<'a, Message> = if injecao {
+                let direita = column![
+                    row![self.botao_criticidade(op), self.botoes_doc(op, Doc::Setup), self.botoes_doc(op, Doc::Fiqi)].spacing(6),
+                    self.view_fiqi_operador(&linhas),
+                ]
+                .spacing(4)
+                .width(FillPortion(1));
+                row![c.width(FillPortion(1)), direita].spacing(20).into()
+            } else {
+                c.into()
+            };
+            col = col.push(container(bloco).padding(14).width(Fill).style(container::bordered_box));
         }
         for aviso in &p.avisos {
             col = col.push(text(aviso.as_str()).size(13).style(text::warning));
         }
         col
+    }
+
+    /// Botão grande do documento da OP (CHECKLIST SETUP ou FIQI; um por
+    /// documento, se os produtos tiverem documentos diferentes): verde =
+    /// assinado, vermelho = falta, cinza = nenhum associado nos Dados P/ OP.
+    fn botoes_doc<'a>(&'a self, op: &'a OpMaquina, doc: Doc) -> Element<'a, Message> {
+        let grande = |sub: String, estilo: EstiloBotao, msg: Option<Message>| -> Element<'a, Message> {
+            botao_da_op(doc.titulo(), sub, estilo, msg)
+        };
+        let lista = docs_da_op(op, doc);
+        if lista.is_empty() {
+            let sub = match doc {
+                Doc::Setup => "Sem checklist associada",
+                Doc::Fiqi | Doc::Qualidade => "Sem FIQI associada",
+            };
+            return grande(sub.into(), button::secondary, None);
+        }
+        let varias = lista.len() > 1;
+        let botoes = lista.into_iter().map(|(id, nome)| {
+            let chave = (doc, op.codigo, id, None);
+            let nome = if varias { format!("{nome} · ") } else { String::new() };
+            let msg = Some(Message::AbrirSetup(chave));
+            if let Some(p) = self.setups.get(&chave) {
+                let sub = format!("{nome}Assinada · {} · {}", p.assinado_nome, setup::data_hora(&p.concluido_em));
+                return grande(sub, button::success, msg);
+            }
+            let situacao = match self.formularios.get(&chave) {
+                _ if !self.setups_lidos.contains(&doc) && self.erro_setups.contains_key(&doc) => {
+                    "Não consegui conferir no servidor"
+                }
+                Some(f) if f.assinatura.is_some() => "Assinada · falta concluir",
+                Some(f) if f.faltam() < f.respostas.len() => "Em preenchimento",
+                _ if doc == Doc::Fiqi => "Falta assinar",
+                _ => "Não preenchida",
+            };
+            grande(format!("{nome}{situacao}"), button::danger, msg)
+        });
+        Column::with_children(botoes).spacing(6).width(Fill).into()
+    }
+
+    /// Botão CHECKLIST CRITICIDADE da OP (cinza, só para ver a checklist; um por
+    /// checklist, se os produtos tiverem checklists diferentes).
+    fn botao_criticidade<'a>(&'a self, op: &'a OpMaquina) -> Element<'a, Message> {
+        let botao = |sub: String, msg: Option<Message>| -> Element<'a, Message> {
+            botao_da_op("CHECKLIST CRITICIDADE", sub, button::secondary, msg)
+        };
+        let mut lista: Vec<&Checklist> = Vec::new();
+        for l in &op.itens {
+            if let SituacaoDadosOp::Cadastrado(d) = &l.dados_op
+                && let Some(c) = &d.checklist_criticidade
+                && !lista.iter().any(|x| x.id == c.id)
+            {
+                lista.push(c);
+            }
+        }
+        if lista.is_empty() {
+            return botao("Sem checklist associada".into(), None);
+        }
+        let botoes = lista.into_iter().map(|c| {
+            let sub = if c.encontrada { format!("{} · ver", c.nome) } else { format!("{} (não veio do servidor)", c.nome) };
+            botao(sub, Some(Message::AbrirChecklist(c.clone())))
+        });
+        Column::with_children(botoes).spacing(6).width(Fill).into()
+    }
+
+    /// Documento aberto: o já assinado (só ver) ou o preenchimento.
+    fn view_setup(&self, chave: Chave) -> Element<'_, Message> {
+        let (doc, op, _, _) = chave;
+        let cabecalho = |nome: &str| {
+            row![
+                column![
+                    text(format!("{} · OP {op}", doc.titulo())).size(24).font(negrito()),
+                    text(nome.to_string()).size(16).style(text::secondary),
+                ]
+                .spacing(2),
+                space::horizontal(),
+                button(text("Fechar").size(14)).padding([6, 16]).style(button::secondary).on_press(Message::FecharSetup),
+            ]
+            .align_y(Center)
+        };
+        if let Some(p) = self.setups.get(&chave) {
+            let nome = match (p.vol, p.volume_quant) {
+                (Some(v), Some(q)) => format!("Volume {} · {} pç · {}", v.n, producao::numero(q, 3), p.nome),
+                (Some(v), None) => format!("Volume {} · {}", v.n, p.nome),
+                (None, _) => p.nome.clone(),
+            };
+            return self.view_setup_concluida(chave, p, cabecalho(&nome));
+        }
+        let Some(f) = self.formularios.get(&chave) else {
+            return column![
+                cabecalho(""),
+                text("Esse documento não está mais nos Dados P/ OP dos produtos desta OP. Atualize a produção.")
+                    .size(15)
+                    .style(text::warning),
+            ]
+            .spacing(16)
+            .into();
+        };
+
+        // O que se confere: os itens da checklist ou a FIQI inteira.
+        let (topo, corpo): (Column<'_, Message>, Column<'_, Message>) = match &f.conteudo {
+            Conteudo::Setup(c) => {
+                let mut topo = column![cabecalho(&c.nome)].spacing(8);
+                if !c.encontrada {
+                    topo = topo.push(
+                        text("Essa checklist não veio do servidor (foi excluída?). Atualize a produção.")
+                            .size(15)
+                            .style(text::danger),
+                    );
+                    return topo.into();
+                }
+                if !c.descricao.is_empty() {
+                    topo = topo.push(text(c.descricao.as_str()).size(14));
+                }
+                topo = topo.push(text(versao(c.versao, &c.atualizado_em, &c.atualizado_por)).size(12).style(text::secondary));
+                (topo, view_itens(c, &f.respostas))
+            }
+            Conteudo::Qualidade { vol, quant, produto, checklist, fiqi } => {
+                let mut topo = column![cabecalho(&format!(
+                    "{produto} · Volume {} · {} pç",
+                    vol.n,
+                    producao::numero(*quant, 3)
+                ))]
+                .spacing(8);
+                topo = topo.push(
+                    text("Responda a CheckList Criticidade e confira a FIQI. Com tudo respondido, assine e conclua.")
+                        .size(14)
+                        .style(text::secondary),
+                );
+                let mut corpo = column![].spacing(12);
+                match checklist {
+                    Some(c) if c.encontrada => {
+                        corpo = corpo
+                            .push(text(format!("CheckList Criticidade: {}", c.nome)).size(18).font(negrito()))
+                            .push(text(versao(c.versao, &c.atualizado_em, &c.atualizado_por)).size(12).style(text::secondary));
+                        if !c.descricao.is_empty() {
+                            corpo = corpo.push(text(c.descricao.as_str()).size(14));
+                        }
+                        corpo = corpo.push(view_itens(c, &f.respostas));
+                    }
+                    Some(c) => {
+                        topo = topo.push(
+                            text(format!("A checklist {} não veio do servidor (foi excluída?). Atualize a produção.", c.nome))
+                                .size(15)
+                                .style(text::danger),
+                        );
+                        return topo.into();
+                    }
+                    None => {
+                        corpo = corpo.push(text("Sem CheckList Criticidade nos Dados P/ OP do produto.").size(14).style(text::warning));
+                    }
+                }
+                corpo = corpo.push(text("FIQI").size(18).font(negrito()));
+                corpo = match fiqi {
+                    Some(fq) if fq.encontrada => corpo.push(self.view_fiqi(fq)),
+                    Some(fq) => corpo.push(
+                        text(format!("A FIQI {} não veio do servidor (foi excluída?).", fq.nome)).size(14).style(text::warning),
+                    ),
+                    None => corpo.push(text("Sem FIQI nos Dados P/ OP do produto.").size(14).style(text::warning)),
+                };
+                (topo, corpo)
+            }
+            Conteudo::Fiqi(fq) => {
+                let mut topo = column![cabecalho(&fq.nome)].spacing(8);
+                if !fq.encontrada {
+                    topo = topo.push(
+                        text("Essa FIQI não veio do servidor (foi excluída?). Atualize a produção.").size(15).style(text::danger),
+                    );
+                    return topo.into();
+                }
+                topo = topo.push(
+                    text("Confira a FIQI abaixo. A assinatura registra que ela foi verificada.").size(14).style(text::secondary),
+                );
+                (topo, column![self.view_fiqi(fq)])
+            }
+        };
+        let corpo = corpo.push(
+            column![
+                text("Observações (opcional)").size(14).font(negrito()),
+                text_input("Escreva aqui se precisar", &f.observacoes).on_input(Message::SetupObs).size(16).padding(10),
+            ]
+            .spacing(6),
+        );
+
+        // Rodapé: assinatura e conclusão.
+        let podem = self.assinantes(doc);
+        let faltam = f.faltam();
+        let assinatura: Element<'_, Message> = if let Some(a) = &f.assinatura {
+            row![
+                text(format!("✔ Assinado por {} ({}) em {}", a.nome, a.cargos, setup::data_hora(&a.em)))
+                    .size(16)
+                    .font(negrito())
+                    .style(text::success)
+                    .width(Fill),
+                button(text("Trocar assinatura").size(13))
+                    .padding([6, 12])
+                    .style(button::secondary)
+                    .on_press_maybe((!f.salvando).then_some(Message::SetupAssinar)),
+            ]
+            .spacing(10)
+            .align_y(Center)
+            .into()
+        } else if f.assinando {
+            let mut c = column![
+                text(if f.conferindo { "Conferindo a tag..." } else { "Passe a tag RFID de quem vai assinar." })
+                    .size(18)
+                    .font(negrito()),
+                text(format!("Podem assinar: {}.", self.nomes_cargos(podem))).size(13).style(text::secondary),
+            ]
+            .spacing(4);
+            if self.rfid.conectado == Some(false) {
+                c = c.push(text("Leitor RFID não encontrado neste computador.").size(13).style(text::warning));
+            }
+            if let Some(e) = &self.rfid.erro {
+                c = c.push(text(format!("Leitor RFID: {e}")).size(13).style(text::danger));
+            }
+            row![
+                c.width(Fill),
+                button(text("Cancelar assinatura").size(13))
+                    .padding([6, 12])
+                    .style(button::secondary)
+                    .on_press(Message::SetupCancelarAssinatura),
+            ]
+            .spacing(10)
+            .align_y(Center)
+            .into()
+        } else {
+            let (dica, estilo): (String, EstiloTexto) = if podem.is_empty() {
+                ("Nenhum cargo pode assinar: defina em Configurações > Gerir permissões.".into(), text::danger)
+            } else if faltam > 0 {
+                (format!("Responda todos os itens para assinar (falta(m) {faltam})."), text::warning)
+            } else {
+                (format!("Podem assinar: {}.", self.nomes_cargos(podem)), text::secondary)
+            };
+            row![
+                button(text("ASSINAR").size(20).font(negrito()))
+                    .padding([12, 32])
+                    .style(button::primary)
+                    .on_press_maybe((!podem.is_empty() && faltam == 0).then_some(Message::SetupAssinar)),
+                text(dica).size(14).style(estilo).width(Fill),
+            ]
+            .spacing(16)
+            .align_y(Center)
+            .into()
+        };
+        let concluir = button(text(if f.salvando { "CONCLUINDO..." } else { "CONCLUIR" }).size(20).font(negrito()))
+            .padding([12, 32])
+            .style(button::success)
+            .on_press_maybe(f.pode_concluir().then_some(Message::SetupConcluir));
+        let mut rodape =
+            column![row![container(assinatura).width(Fill), concluir].spacing(16).align_y(Center)].spacing(8);
+        if f.assinatura.is_none() {
+            rodape = rodape.push(text("CONCLUIR só é liberado depois da assinatura.").size(12).style(text::secondary));
+        }
+        if let Some((erro, msg)) = &f.aviso {
+            let estilo: EstiloTexto = if *erro { text::danger } else { text::success };
+            rodape = rodape.push(text(msg.as_str()).size(14).style(estilo));
+        }
+        column![
+            topo,
+            scrollable(corpo).spacing(8).height(Fill),
+            container(rodape).padding(14).width(Fill).style(container::bordered_box),
+        ]
+        .spacing(14)
+        .into()
+    }
+
+    /// Documento já assinado: o que foi respondido (ou a FIQI) e quem assinou.
+    fn view_setup_concluida<'a>(
+        &'a self,
+        (doc, op, id, vol): Chave,
+        p: &'a Preenchida,
+        cabecalho: iced::widget::Row<'a, Message>,
+    ) -> Element<'a, Message> {
+        let mut topo = column![cabecalho].spacing(8);
+        if let Some(s) = &self.status_setup {
+            topo = topo.push(text(s.as_str()).size(15).font(negrito()).style(text::success));
+        }
+        topo = topo.push(
+            text(format!(
+                "✔ Assinado por {} ({}) em {}",
+                p.assinado_nome,
+                p.assinado_cargos.join(", "),
+                setup::data_hora(&p.assinado_em)
+            ))
+            .size(16)
+            .font(negrito())
+            .style(text::success),
+        );
+        let mut info = vec![format!("Concluída em {}", setup::data_hora(&p.concluido_em))];
+        info.extend(p.injetora.as_ref().map(|i| format!("Injetora {i}")));
+        info.extend(p.operador_nome.as_ref().map(|o| format!("Operador {o}")));
+        info.extend(p.terminal.as_ref().map(|t| format!("Terminal {t}")));
+        info.push(format!("Versão {}", p.versao));
+        topo = topo.push(text(info.join(" · ")).size(13).style(text::secondary));
+
+        let mut itens = column![].spacing(6);
+        if !p.observacoes.is_empty() {
+            itens = itens.push(secao("Observações de quem assinou", &p.observacoes));
+        }
+        for (i, r) in p.respostas.iter().enumerate() {
+            itens = itens.push(
+                container(
+                    row![
+                        text(format!("{}.", i + 1)).size(15).font(negrito()).width(40),
+                        text(r.descricao.as_str()).size(15).width(Fill),
+                        text(r.resposta.as_str()).size(16).font(negrito()),
+                    ]
+                    .spacing(12)
+                    .align_y(Center),
+                )
+                .padding([8, 14])
+                .width(Fill)
+                .style(container::rounded_box),
+            );
+        }
+        // FIQI: mostra como está hoje, para consulta.
+        if doc == Doc::Fiqi
+            && let Some(fq) = self.painel.as_ref().and_then(|pn| pn.ops.iter().find(|o| o.codigo == op)).and_then(|o| {
+                fiqis_da_op(o).into_iter().find(|f| f.id == id)
+            })
+        {
+            if fq.versao != p.versao {
+                itens = itens.push(
+                    text(format!("A FIQI mudou depois da assinatura (assinada a versão {}, hoje é a {}).", p.versao, fq.versao))
+                        .size(13)
+                        .style(text::warning),
+                );
+            }
+            itens = itens.push(self.view_fiqi(fq));
+        }
+        // Verificação de qualidade: a FIQI do produto como está hoje.
+        if doc == Doc::Qualidade
+            && let Some(fq) = self
+                .painel
+                .as_ref()
+                .and_then(|pn| pn.ops.iter().find(|o| o.codigo == op))
+                .zip(vol)
+                .and_then(|(o, v)| volume_da_op(o, v))
+                .and_then(|(l, _)| match &l.dados_op {
+                    SituacaoDadosOp::Cadastrado(d) => d.fiqi.as_ref().filter(|f| f.encontrada),
+                    _ => None,
+                })
+        {
+            itens = itens.push(text("FIQI (como está hoje)").size(18).font(negrito())).push(self.view_fiqi(fq));
+        }
+        column![topo, scrollable(itens).spacing(8).height(Fill)].spacing(14).into()
     }
 
     /// Peso em tempo real, bem grande.
@@ -1319,7 +2900,222 @@ impl App {
         center(container(col).padding(24).style(container::rounded_box)).into()
     }
 
+    /// Aviso de botão com permissão: pede a tag de quem pode.
+    fn view_pedido_permissao<'a>(&'a self, p: &'a PedidoPermissao) -> Element<'a, Message> {
+        let mut col = column![
+            text("Permissão necessária").size(20).font(negrito()),
+            text(format!("\"{}\" é só para: {}.", p.botao.nome(), self.nomes_cargos(&p.cargos))).size(15),
+            text(if p.buscando { "Conferindo a tag..." } else { "Passe a tag RFID de alguém com um desses cargos." })
+                .size(16)
+                .font(negrito()),
+        ]
+        .spacing(12);
+        if self.rfid.conectado == Some(false) {
+            col = col.push(text("Leitor RFID não encontrado neste computador.").size(13).style(text::warning));
+        }
+        if let Some(e) = &self.rfid.erro {
+            col = col.push(text(format!("Leitor RFID: {e}")).size(13).style(text::danger));
+        }
+        if let Some(a) = &p.aviso {
+            col = col.push(text(a.as_str()).size(14).style(text::danger));
+        }
+        col.push(
+            row![space::horizontal(), button(text("Cancelar").size(14)).padding([6, 16]).style(button::secondary).on_press(Message::CancelarPermissao)],
+        )
+        .into()
+    }
+
+    /// Abas Geral e Gerir permissões.
     fn view_configuracoes(&self) -> Element<'_, Message> {
+        let mut abas = row![].spacing(6);
+        for (a, rotulo) in [(CfgAba::Geral, "Geral"), (CfgAba::Permissoes, "Gerir permissões")] {
+            let estilo: EstiloBotao = if self.cfg_aba == a { button::primary } else { button::secondary };
+            abas = abas.push(button(text(rotulo).size(14)).padding([6, 16]).style(estilo).on_press(Message::CfgAba(a)));
+        }
+        let corpo = match self.cfg_aba {
+            CfgAba::Geral => self.view_cfg_geral(),
+            CfgAba::Permissoes => self.view_permissoes(),
+        };
+        column![abas, corpo].spacing(14).into()
+    }
+
+    /// Permissões dos botões: cargos do RH (e quem os tem) e os cargos de cada botão.
+    fn view_permissoes(&self) -> Element<'_, Message> {
+        let p = &self.perm_edicao;
+        let titulo = |s: &'static str| text(s).size(18).font(negrito());
+        let ajuda = |s: &'static str| text(s).size(13).style(text::secondary);
+        fn cartao(c: Column<'_, Message>) -> container::Container<'_, Message> {
+            container(c).padding(16).width(Fill).style(container::rounded_box)
+        }
+
+        // Cargos do RH (só leitura: são criados no RH)
+        let mut cargos_col = column![
+            titulo("Cargos do RH"),
+            ajuda("Os cargos e quem os tem vêm das informações adicionais do RH. Para mudar, altere lá."),
+        ]
+        .spacing(10);
+        let lista = match &self.cargos {
+            None => {
+                cargos_col = cargos_col.push(text("Buscando os cargos no RH...").size(13).style(text::secondary));
+                None
+            }
+            Some(Err(e)) => {
+                cargos_col = cargos_col.push(text(format!("Não consegui buscar os cargos: {e}")).size(13).style(text::danger));
+                None
+            }
+            Some(Ok((c, pessoas))) => Some((c, pessoas)),
+        };
+        if let Some((c, pessoas)) = lista {
+            if c.lista.is_empty() {
+                cargos_col = cargos_col.push(text("Nenhum cargo cadastrado no RH.").size(13).style(text::warning));
+            }
+            for cargo in &c.lista {
+                let mut nomes: Vec<String> = c
+                    .quem_tem(&cargo.id)
+                    .map(|cpf| pessoas.iter().find(|f| &f.cpf == cpf).map_or_else(|| format!("CPF {cpf}"), |f| f.nome.clone()))
+                    .collect();
+                nomes.sort();
+                let quem = if nomes.is_empty() { "ninguém".to_string() } else { nomes.join(", ") };
+                cargos_col = cargos_col.push(
+                    row![
+                        text(cargo.nome.as_str()).size(15).font(negrito()).width(260),
+                        text(quem).size(14).width(Fill),
+                    ]
+                    .spacing(10),
+                );
+            }
+        }
+
+        // Regras dos botões
+        let mut regras = column![
+            titulo("Regras dos botões"),
+            ajuda("Sem cargo marcado, o botão é livre. Marcando cargos, o clique pede a tag RFID de alguém com um deles."),
+        ]
+        .spacing(12);
+        for b in Botao::TODOS {
+            let marcados = p.exigidos(b).unwrap_or_default();
+            let mut caixas: Vec<Element<'_, Message>> = Vec::new();
+            if let Some((c, _)) = lista {
+                for cargo in &c.lista {
+                    let id = cargo.id.clone();
+                    caixas.push(
+                        iced::widget::checkbox(marcados.contains(&cargo.id))
+                            .label(cargo.nome.as_str())
+                            .text_size(14)
+                            .on_toggle(move |_| Message::PermCargo(b, id.clone()))
+                            .into(),
+                    );
+                }
+            }
+            // Cargo marcado que sumiu do RH: aparece para poder desmarcar.
+            for id in marcados.iter().filter(|id| lista.is_none_or(|(c, _)| !c.lista.iter().any(|x| &x.id == *id))) {
+                let id2 = id.clone();
+                caixas.push(
+                    iced::widget::checkbox(true)
+                        .label(self.nomes_cargos(std::slice::from_ref(id)))
+                        .text_size(14)
+                        .on_toggle(move |_| Message::PermCargo(b, id2.clone()))
+                        .into(),
+                );
+            }
+            let situacao = if marcados.is_empty() {
+                text("Livre").size(13).style(text::secondary)
+            } else {
+                text("Com permissão").size(13).style(text::warning)
+            };
+            regras = regras.push(
+                row![
+                    text(b.nome()).size(14).width(340),
+                    container(situacao).width(110),
+                    iced::widget::Row::with_children(caixas).spacing(18).width(Fill).wrap(),
+                ]
+                .spacing(10)
+                .align_y(Center),
+            );
+        }
+
+        // Quem assina os documentos das OPs (Checklist Setup e FIQI)
+        let mut assinam = column![
+            titulo("Assinaturas dos documentos da OP"),
+            ajuda("Cargos que podem assinar cada documento. Sem cargo marcado, ninguém consegue assinar (nem concluir)."),
+        ]
+        .spacing(12);
+        for doc in Doc::TODOS {
+            let marcados = p.assinantes(doc.regra());
+            let mut caixas: Vec<Element<'_, Message>> = Vec::new();
+            if let Some((c, _)) = lista {
+                for cargo in &c.lista {
+                    let id = cargo.id.clone();
+                    caixas.push(
+                        iced::widget::checkbox(marcados.contains(&cargo.id))
+                            .label(cargo.nome.as_str())
+                            .text_size(14)
+                            .on_toggle(move |_| Message::PermAssinante(doc, id.clone()))
+                            .into(),
+                    );
+                }
+            }
+            // Cargo marcado que sumiu do RH: aparece para poder desmarcar.
+            for id in marcados.iter().filter(|id| lista.is_none_or(|(c, _)| !c.lista.iter().any(|x| &x.id == *id))) {
+                let id2 = id.clone();
+                caixas.push(
+                    iced::widget::checkbox(true)
+                        .label(self.nomes_cargos(std::slice::from_ref(id)))
+                        .text_size(14)
+                        .on_toggle(move |_| Message::PermAssinante(doc, id2.clone()))
+                        .into(),
+                );
+            }
+            let situacao = if marcados.is_empty() {
+                text("Ninguém assina").size(13).style(text::danger)
+            } else {
+                text("Com cargo").size(13).style(text::success)
+            };
+            assinam = assinam.push(
+                row![
+                    text(format!("Assinar a {}", doc.titulo())).size(14).width(340),
+                    container(situacao).width(110),
+                    iced::widget::Row::with_children(caixas).spacing(18).width(Fill).wrap(),
+                ]
+                .spacing(10)
+                .align_y(Center),
+            );
+        }
+
+        // Salvar
+        let salvo = self.permissoes.as_ref().map(|d| &d.dados);
+        let mudou = salvo.map_or(*p != Permissoes::default(), |s| s != p);
+        let mut barra = row![
+            button(text(if self.salvando_perm { "Salvando..." } else { "Salvar" }).size(14))
+                .padding([8, 18])
+                .style(button::primary)
+                .on_press_maybe((mudou && !self.salvando_perm).then_some(Message::PermSalvar)),
+            button(text("Descartar mudanças").size(14))
+                .padding([8, 14])
+                .style(button::secondary)
+                .on_press_maybe(mudou.then_some(Message::PermDescartar)),
+        ]
+        .spacing(10)
+        .align_y(Center);
+        if mudou {
+            barra = barra.push(text("Há mudanças não salvas.").size(13).style(text::warning));
+        }
+        if let Some((erro, msg)) = &self.status_perm {
+            let estilo: EstiloTexto = if *erro { text::danger } else { text::success };
+            barra = barra.push(text(msg.as_str()).size(13).style(estilo));
+        }
+        if let Some(e) = &self.erro_permissoes {
+            barra = barra.push(text(format!("Não consegui ler as permissões do servidor: {e}")).size(13).style(text::danger));
+        }
+
+        scrollable(
+            column![barra, cartao(cargos_col), cartao(regras), cartao(assinam)].spacing(16),
+        )
+        .spacing(8)
+        .into()
+    }
+
+    fn view_cfg_geral(&self) -> Element<'_, Message> {
         let status = |s: &Option<(bool, String)>| -> Option<Element<'_, Message>> {
             s.as_ref().map(|(erro, msg)| {
                 let estilo: EstiloTexto = if *erro { text::danger } else { text::success };
@@ -1522,21 +3318,56 @@ fn peso_fmt(kg: f64) -> String {
 }
 
 /// "2100080 · ESTOJO PEQUENO" (só a descrição se não houver código).
+/// Itens da checklist sendo preenchida: um botão por opção (a marcada em azul);
+/// o número fica vermelho enquanto o item não tem resposta.
+fn view_itens<'a>(c: &'a Checklist, respostas: &'a [Option<String>]) -> Column<'a, Message> {
+    let mut itens = column![].spacing(8);
+    for (i, (item, resp)) in c.itens.iter().zip(respostas).enumerate() {
+        let opcoes = item.opcoes.iter().map(|o| {
+            let marcada = resp.as_ref() == Some(o);
+            let estilo: EstiloBotao = if marcada { button::primary } else { button::secondary };
+            let rotulo = if marcada { format!("✔ {o}") } else { o.clone() };
+            button(text(rotulo).size(16)).padding([10, 20]).style(estilo).on_press(Message::SetupResposta(i, o.clone())).into()
+        });
+        let numero = text(format!("{}.", i + 1)).size(16).font(negrito()).width(40);
+        let numero = if resp.is_none() { numero.style(text::danger) } else { numero };
+        itens = itens.push(
+            container(
+                row![numero, text(item.descricao.as_str()).size(16).width(Fill), iced::widget::Row::with_children(opcoes).spacing(8)]
+                    .spacing(12)
+                    .align_y(Center),
+            )
+            .padding([10, 14])
+            .width(Fill)
+            .style(container::rounded_box),
+        );
+    }
+    itens
+}
+
 fn nome_item(l: &Linha) -> String {
     if l.codigo_proprio.is_empty() { l.descricao.clone() } else { format!("{} · {}", l.codigo_proprio, l.descricao) }
 }
 
 /// Quantidades e tempos dos itens mostrados (todos no GERAL, ou o escolhido), em
 /// duas linhas com as colunas alinhadas: pedido/feito/falta e, embaixo, os tempos.
+/// "13.000 pç (em máquina: 9.400 pç · 94 volumes)": o feito parcial e o que ainda
+/// não saiu em palets (`em_maquina`: peças, volumes).
+fn feito_parcial(feito: f64, (pecas, volumes): (f64, usize)) -> String {
+    let n = producao::numero;
+    let s = if volumes == 1 { "" } else { "s" };
+    format!("{} pç (em máquina: {} pç · {volumes} volume{s})", n(feito, 3), n(pecas, 3))
+}
+
 fn view_resumo<'a>(linhas: &[&'a Linha]) -> Element<'a, Message> {
     const COLUNA: f32 = 280.0;
     let n = producao::numero;
     let soma = |f: fn(&Linha) -> f64| linhas.iter().map(|l| f(l)).sum::<f64>();
     let (quant, feito, falta) = (soma(|l| l.quant), soma(|l| l.feito), soma(Linha::falta));
-    let pct = if quant > 0.0 { format!(" ({:.0}%)", 100.0 * feito / quant) } else { String::new() };
+    let em_maquina = (soma(Linha::em_maquina), linhas.iter().map(|l| l.volumes_em_maquina()).sum::<usize>());
     let pecas = row![
         dado("Pedido total", format!("{} pç", n(quant, 3))).width(COLUNA),
-        dado("Feito parcial", format!("{} pç{pct}", n(feito, 3))).width(COLUNA),
+        dado("Feito parcial", feito_parcial(feito, em_maquina)).width(COLUNA),
         dado("Falta produzir", format!("{} pç", n(falta, 3))).width(COLUNA),
     ];
     let sem_mo = linhas.iter().filter(|l| !l.tem_mo()).count();
@@ -1573,12 +3404,8 @@ fn view_resumo<'a>(linhas: &[&'a Linha]) -> Element<'a, Message> {
 
     let mut col = column![].spacing(10);
     // Um item só (escolhido, ou a OP tem um item): código e nome dele em cima do resumo.
-    // Logo abaixo dele, os botões das checklists e da FIQI.
     if let [l] = linhas {
         col = col.push(text(nome_item(l)).size(20).font(negrito()));
-        if let SituacaoDadosOp::Cadastrado(d) = &l.dados_op {
-            col = col.push(links_dados_op(d));
-        }
     }
     col.push(pecas).push(tempos).push(pesos).into()
 }
@@ -1587,17 +3414,17 @@ fn view_resumo<'a>(linhas: &[&'a Linha]) -> Element<'a, Message> {
 /// (no GERAL com vários itens; senão já estão no resumo da OP).
 /// `chave`: (OP, posição do item), para abrir/esconder a tabela de insumos (`insumos_aberto`)
 /// e trocar a janela (`janela`) da tabela "Volumes lançados" (`grade`: linhas, colunas).
-fn view_linha(
-    l: &Linha,
+fn view_linha<'a>(
+    l: &'a Linha,
     com_quantidades: bool,
     chave: (i64, usize),
     insumos_aberto: bool,
     grade: (usize, usize),
     janela: usize,
-) -> Element<'_, Message> {
+    extras: ExtrasLinha<'a>,
+) -> Element<'a, Message> {
     let n = producao::numero;
     let peso = |kg: f64| if l.peso_un > 0.0 { peso_fmt(kg) } else { "sem peso".into() };
-    let pct = if l.quant > 0.0 { format!(" ({:.0}%)", 100.0 * l.feito / l.quant) } else { String::new() };
     let peso_pc = column![
         text("Peso/pç").size(13).style(text::secondary),
         text(peso(l.peso_un)).size(17).font(negrito())
@@ -1615,7 +3442,7 @@ fn view_linha(
         dados = dados
             .push(dado("Peso total", peso(l.peso_total())))
             .push(dado("Pedido total", format!("{} pç", n(l.quant, 3))))
-            .push(dado("Feito parcial", format!("{} pç{pct}", n(l.feito, 3))))
+            .push(dado("Feito parcial", feito_parcial(l.feito, (l.em_maquina(), l.volumes_em_maquina()))))
             .push(dado("Falta", format!("{} pç", n(l.falta(), 3))));
     }
     if com_quantidades && l.tem_mo() {
@@ -1672,13 +3499,10 @@ fn view_linha(
     } else {
         None
     };
-    // Sem as quantidades (item sozinho), o nome e os botões já estão em cima do resumo da OP.
+    // Sem as quantidades (item sozinho), o nome já está em cima do resumo da OP.
     let mut col = column![].spacing(8);
     if com_quantidades {
         col = col.push(text(nome_item(l)).size(15).font(negrito()));
-        if let SituacaoDadosOp::Cadastrado(d) = &l.dados_op {
-            col = col.push(links_dados_op(d));
-        }
     }
     col = col.push(dados);
     match &l.dados_op {
@@ -1695,7 +3519,77 @@ fn view_linha(
     if let Some(t) = insumos {
         col = col.push(t);
     }
-    col.push(view_volumes(l, chave, grade, janela)).into()
+    // Palets fechados do item: abre/fecha no botão.
+    let (op, item) = chave;
+    let rotulo = if extras.retiradas_aberto { "▾ Esconder retiradas" } else { "▸ Mostrar retiradas" };
+    let k = extras.palets.len();
+    col = col.push(
+        button(text(format!("{rotulo} ({k} palet{})", if k == 1 { "" } else { "s" })).size(13))
+            .padding([4, 10])
+            .style(button::secondary)
+            .on_press(Message::AlternarRetiradas(op, item)),
+    );
+    if extras.retiradas_aberto {
+        col = col.push(view_retiradas(l, &extras.palets));
+    }
+    col.push(view_volumes(l, chave, grade, janela, &extras.verificados)).into()
+}
+
+/// O que `view_linha` precisa além do item: volumes verificados, palets e se
+/// a relação de palets está aberta.
+struct ExtrasLinha<'a> {
+    verificados: HashSet<usize>,
+    palets: Vec<&'a Palet>,
+    retiradas_aberto: bool,
+}
+
+/// Relação dos palets fechados do item (volumes, peças, quem retirou), com
+/// alterar e apagar, e os totais retirados e em máquina.
+fn view_retiradas<'a>(l: &'a Linha, palets: &[&'a Palet]) -> Element<'a, Message> {
+    let n = producao::numero;
+    if palets.is_empty() {
+        return text("Nenhum palet fechado neste item.").size(13).style(text::secondary).into();
+    }
+    // Peças pelos volumes lançados de agora (se algum sumiu, vale o que o palet guardou).
+    let pecas = |p: &Palet| {
+        let faixa: Vec<f64> = l.volumes.iter().enumerate().filter(|(i, _)| p.contem(i + 1)).map(|(_, v)| v.quant).collect();
+        if faixa.len() == p.volumes() { faixa.iter().sum() } else { p.quant }
+    };
+    let cab = |s: &'static str| text(s).size(12).font(negrito());
+    let cel = |s: String| text(s).size(13);
+    let linhas: Vec<(usize, &Palet)> = palets.iter().copied().enumerate().map(|(i, p)| (i + 1, p)).collect();
+    let colunas = [
+        table::column(cab("Palet"), move |(i, _): (usize, &Palet)| cel(format!("{i}º"))).align_x(Horizontal::Right),
+        table::column(cab("Volumes"), move |(_, p): (usize, &Palet)| cel(format!("{} a {}", p.volume_inicio, p.volume_fim))),
+        table::column(cab("Qtd volumes"), move |(_, p): (usize, &Palet)| cel(p.volumes().to_string())).align_x(Horizontal::Right),
+        table::column(cab("Peças"), move |(_, p): (usize, &Palet)| cel(format!("{} pç", n(pecas(p), 3)))).align_x(Horizontal::Right),
+        table::column(cab("Retirado por"), move |(_, p): (usize, &Palet)| {
+            let mut c = column![cel(p.retirador_nome.clone())];
+            if let (Some(quem), Some(em)) = (&p.alterado_nome, &p.alterado_em) {
+                c = c.push(text(format!("alterado por {quem} · {}", setup::data_hora(em))).size(11).style(text::secondary));
+            }
+            c
+        }),
+        table::column(cab("Quando"), move |(_, p): (usize, &Palet)| cel(setup::data_hora(&p.retirado_em))),
+        table::column(cab(""), move |(_, p): (usize, &Palet)| {
+            row![
+                button(text("Alterar").size(12)).padding([3, 10]).style(button::secondary).on_press(Message::AlterarPalet(p.id)),
+                button(text("Apagar").size(12)).padding([3, 10]).style(button::danger).on_press(Message::ApagarPalet(p.id)),
+            ]
+            .spacing(6)
+        }),
+    ];
+    let (vols, total): (usize, f64) = palets.iter().fold((0, 0.0), |(v, t), p| (v + p.volumes(), t + pecas(p)));
+    let totais = text(format!(
+        "Total retirado: {} palet(s) · {vols} volumes · {} pç   ·   Em máquina: {} volumes · {} pç",
+        palets.len(),
+        n(total, 3),
+        l.volumes_em_maquina(),
+        n(l.em_maquina(), 3)
+    ))
+    .size(13)
+    .font(negrito());
+    column![table(colunas, linhas).padding_x(8).padding_y(4).width(Fill), totais].spacing(6).into()
 }
 
 /// Opções de linhas (por coluna) e colunas (por janela) da tabela "Volumes lançados".
@@ -1711,6 +3605,21 @@ enum Qualidade {
     Verificado,
     /// Não precisa (cinza).
     Dispensado,
+}
+
+/// Situação do volume `n` (1 = primeiro) de `previstos` para a Qualidade.
+fn qualidade_volume(n: usize, previstos: usize, criticidade: Option<i64>, verificado: bool) -> Qualidade {
+    match (verificado, producao::inspecionar(n, previstos, criticidade)) {
+        (true, _) => Qualidade::Verificado,
+        (false, true) => Qualidade::Verificar,
+        (false, false) => Qualidade::Dispensado,
+    }
+}
+
+/// Volume que já saiu em palet: letras brancas (no tema claro, a cor normal do texto).
+fn texto_retirado(t: &Theme) -> text::Style {
+    let p = t.extended_palette();
+    text::Style { color: Some(if p.is_dark { iced::Color::WHITE } else { p.background.base.text }) }
 }
 
 fn bolinha<'a>(q: Qualidade) -> Element<'a, Message> {
@@ -1736,7 +3645,16 @@ fn janelas_volumes(total: usize, (linhas, colunas): (usize, usize)) -> usize {
 
 /// Tabela "Volumes lançados": os volumes em `grade.1` colunas de `grade.0` linhas
 /// cada (1 a 10, 11 a 20...); o que não cabe vai para as próximas janelas (setas).
-fn view_volumes(l: &Linha, (op, item): (i64, usize), grade: (usize, usize), janela: usize) -> Element<'_, Message> {
+/// `verificados`: números dos volumes já verificados pela Qualidade (verdes).
+/// Clicar numa linha abre o menu de ações do volume.
+fn view_volumes<'a>(
+    l: &'a Linha,
+    (op, item): (i64, usize),
+    grade: (usize, usize),
+    janela: usize,
+    verificados: &HashSet<usize>,
+) -> Element<'a, Message> {
+    let cod = l.cod_produto;
     let titulo = text("Volumes lançados").size(14).font(negrito());
     let rotulo = |s: &'static str| text(s).size(12).style(text::secondary);
     let mut topo = row![
@@ -1769,11 +3687,7 @@ fn view_volumes(l: &Linha, (op, item): (i64, usize), grade: (usize, usize), jane
 
     // Qualidade: pela criticidade e pelo total de volumes previsto para a linha.
     let (previstos, criticidade) = (l.volumes_previstos(), l.criticidade());
-    let qualidade = move |n: usize, v: &Volume| match (producao::inspecionar(n, previstos, criticidade), v.verificado) {
-        (_, true) => Qualidade::Verificado,
-        (true, false) => Qualidade::Verificar,
-        (false, false) => Qualidade::Dispensado,
-    };
+    let qualidade = |n: usize| qualidade_volume(n, previstos, criticidade, verificados.contains(&n));
     let legenda = row![
         bolinha(Qualidade::Verificar),
         rotulo("verificar"),
@@ -1787,6 +3701,9 @@ fn view_volumes(l: &Linha, (op, item): (i64, usize), grade: (usize, usize), jane
         })
         .size(12)
         .style(text::secondary),
+        text("· letras:").size(12).style(text::secondary),
+        text("em máquina").size(12).style(text::warning),
+        text("retirado em palet").size(12).style(texto_retirado),
     ]
     .spacing(5)
     .align_y(Center);
@@ -1795,24 +3712,39 @@ fn view_volumes(l: &Linha, (op, item): (i64, usize), grade: (usize, usize), jane
     let (linhas, colunas) = grade;
     let inicio = janela * linhas * colunas;
     let cab = |s: &'static str| text(s).size(12).font(negrito());
-    let cel = |s: String| text(s).size(13);
+    // Letras: amarelas = ainda na máquina; brancas = já saiu em palet.
+    let retirados = &l.retirados;
+    let cel = move |n: usize, s: String| text(s).size(13).style(if retirados.contains(&n) { texto_retirado } else { text::warning });
     let tabelas = l.volumes[inicio..]
         .iter()
         .enumerate()
-        .map(|(i, v)| (inicio + i + 1, v))
+        .map(|(i, v)| (inicio + i + 1, v, qualidade(inicio + i + 1)))
         .take(linhas * colunas)
         .collect::<Vec<_>>()
         .chunks(linhas)
         .map(|parte| {
+            // Clicar em qualquer célula da linha abre o menu de ações do volume.
+            let celula = move |n: usize, e: Element<'static, Message>| -> Element<'static, Message> {
+                match cod {
+                    Some(cod_produto) => mouse_area(e)
+                        .interaction(iced::mouse::Interaction::Pointer)
+                        .on_press(Message::MenuVolume(op, Vol { linha: item, cod_produto, n }))
+                        .on_right_press(Message::MenuVolume(op, Vol { linha: item, cod_produto, n }))
+                        .into(),
+                    None => e,
+                }
+            };
+            type L<'v> = (usize, &'v Volume, Qualidade);
             let colunas = [
-                table::column(cab("Volume"), move |(i, _): (usize, &Volume)| cel(i.to_string())).align_x(Horizontal::Right),
-                table::column(cab("Quant"), move |(_, v): (usize, &Volume)| {
-                    cel(format!("{} pç", producao::numero(v.quant, 3)))
+                table::column(cab("Volume"), move |(i, _, _): L<'_>| celula(i, cel(i, i.to_string()).into()))
+                    .align_x(Horizontal::Right),
+                table::column(cab("Quant"), move |(i, v, _): L<'_>| {
+                    celula(i, cel(i, format!("{} pç", producao::numero(v.quant, 3))).into())
                 })
                 .align_x(Horizontal::Right),
-                table::column(cab("Operador"), move |(_, v): (usize, &Volume)| cel(v.operador.clone())),
-                table::column(cab("Data/Hora"), move |(_, v): (usize, &Volume)| cel(v.em.clone())),
-                table::column(cab("Qualidade"), move |(i, v): (usize, &Volume)| bolinha(qualidade(i, v)))
+                table::column(cab("Operador"), move |(i, v, _): L<'_>| celula(i, cel(i, v.operador.clone()).into())),
+                table::column(cab("Data/Hora"), move |(i, v, _): L<'_>| celula(i, cel(i, v.em.clone()).into())),
+                table::column(cab("Qualidade"), move |(i, _, q): L<'_>| celula(i, bolinha(q)))
                     .align_x(Horizontal::Center),
             ];
             container(table(colunas, parte.to_vec()).padding_x(6).padding_y(3)).width(Fill).into()
@@ -1824,24 +3756,90 @@ fn view_volumes(l: &Linha, (op, item): (i64, usize), grade: (usize, usize), jane
     column![topo, iced::widget::Row::with_children(tabelas).spacing(16)].spacing(6).into()
 }
 
-/// Botões das checklists (criticidade e setup) e da FIQI do produto.
-fn links_dados_op(d: &DadosOp) -> Element<'_, Message> {
-    let fiqi: Element<'_, Message> = match &d.fiqi {
-        Some(f) => button(text(format!("{}  ›", f.nome)).size(15).font(negrito()))
-            .padding([2, 8])
-            .style(button::secondary)
-            .on_press(Message::AbrirDadosOp)
-            .into(),
-        None => text("Não definida").size(15).style(text::secondary).into(),
-    };
-    row![
-        rotulado("CheckList Criticidade", link_checklist(d.checklist_criticidade.as_ref())),
-        rotulado("CheckList Setup", link_checklist(d.checklist_setup.as_ref())),
-        rotulado("FIQI", fiqi),
-    ]
-    .spacing(28)
-    .into()
+/// Altura dos botões da OP (CHECKLIST CRITICIDADE, CHECKLIST SETUP e FIQI):
+/// a mesma nos três, com espaço para a linha de baixo quebrar em duas.
+const ALTURA_BOTAO_OP: f32 = 54.0;
+
+/// Botão da OP: título em negrito e uma linha de situação embaixo, centralizados.
+/// Ocupa a largura que tiver (os três dividem a fileira por igual).
+fn botao_da_op<'a>(titulo: &'a str, sub: String, estilo: EstiloBotao, msg: Option<Message>) -> Element<'a, Message> {
+    let conteudo = column![text(titulo).size(12).font(negrito()), text(sub).size(10).align_x(Horizontal::Center)]
+        .spacing(1)
+        .align_x(Center)
+        .width(Fill);
+    button(container(conteudo).center_y(Fill).width(Fill))
+        .padding([4, 12])
+        .width(Fill)
+        .height(ALTURA_BOTAO_OP)
+        .style(estilo)
+        .on_press_maybe(msg)
+        .into()
 }
+
+/// Checklists Setup dos Dados P/ OP dos produtos da OP, sem repetir (na ordem dos itens).
+fn checklists_setup(op: &OpMaquina) -> Vec<&Checklist> {
+    let mut lista: Vec<&Checklist> = Vec::new();
+    for l in &op.itens {
+        if let SituacaoDadosOp::Cadastrado(d) = &l.dados_op
+            && let Some(c) = &d.checklist_setup
+            && !lista.iter().any(|x| x.id == c.id)
+        {
+            lista.push(c);
+        }
+    }
+    lista
+}
+
+/// FIQIs dos Dados P/ OP dos produtos da OP, sem repetir (na ordem dos itens).
+fn fiqis_da_op(op: &OpMaquina) -> Vec<&Fiqi> {
+    let mut lista: Vec<&Fiqi> = Vec::new();
+    for l in &op.itens {
+        if let SituacaoDadosOp::Cadastrado(d) = &l.dados_op
+            && let Some(f) = &d.fiqi
+            && !lista.iter().any(|x| x.id == f.id)
+        {
+            lista.push(f);
+        }
+    }
+    lista
+}
+
+/// Documentos da OP para os botões: (id, nome).
+fn docs_da_op(op: &OpMaquina, doc: Doc) -> Vec<(i64, &str)> {
+    match doc {
+        Doc::Setup => checklists_setup(op).into_iter().map(|c| (c.id, c.nome.as_str())).collect(),
+        Doc::Fiqi => fiqis_da_op(op).into_iter().map(|f| (f.id, f.nome.as_str())).collect(),
+        // Fica no menu de cada volume, não nos botões da OP.
+        Doc::Qualidade => Vec::new(),
+    }
+}
+
+/// Item e volume `vol` da OP (`None` = não está mais na OP).
+fn volume_da_op(op: &OpMaquina, vol: Vol) -> Option<(&Linha, &Volume)> {
+    let l = op.itens.get(vol.linha).filter(|l| l.cod_produto == Some(vol.cod_produto))?;
+    Some((l, l.volumes.get(vol.n.checked_sub(1)?)?))
+}
+
+/// O documento `id` da OP (ou do volume `vol`), para preencher/assinar.
+fn conteudo_da_op(op: &OpMaquina, doc: Doc, id: i64, vol: Option<Vol>) -> Option<Conteudo> {
+    match doc {
+        Doc::Setup => checklists_setup(op).into_iter().find(|c| c.id == id).cloned().map(Conteudo::Setup),
+        Doc::Fiqi => fiqis_da_op(op).into_iter().find(|f| f.id == id).cloned().map(Conteudo::Fiqi),
+        Doc::Qualidade => {
+            let vol = vol?;
+            let (l, v) = volume_da_op(op, vol)?;
+            let SituacaoDadosOp::Cadastrado(d) = &l.dados_op else { return None };
+            Some(Conteudo::Qualidade {
+                vol,
+                quant: v.quant,
+                produto: nome_item(l),
+                checklist: d.checklist_criticidade.clone().map(Box::new),
+                fiqi: d.fiqi.clone().map(Box::new),
+            })
+        }
+    }
+}
+
 
 fn view_atencoes(atencoes: &str) -> Column<'_, Message> {
     column![
@@ -2058,6 +4056,60 @@ impl App {
             col = col.push(text("Nenhum").size(14).style(text::secondary));
         } else {
             col = col.push(fotos);
+        }
+        container(col).padding(14).width(Fill).style(container::bordered_box).into()
+    }
+
+    /// Painel à direita da OP, para o operador: de cada FIQI dos itens mostrados
+    /// (sem repetir), a instrução de operação em cima e as fotos/anexos (com as
+    /// descrições) embaixo.
+    fn view_fiqi_operador<'a>(&'a self, linhas: &[&'a Linha]) -> Element<'a, Message> {
+        let mut fiqis: Vec<&'a Fiqi> = Vec::new();
+        let mut sem = false;
+        for l in linhas {
+            match &l.dados_op {
+                SituacaoDadosOp::Cadastrado(d) => match &d.fiqi {
+                    Some(f) if !fiqis.iter().any(|x| x.id == f.id) => fiqis.push(f),
+                    Some(_) => {}
+                    None => sem = true,
+                },
+                _ => sem = true,
+            }
+        }
+        let mut col = column![].spacing(14);
+        if fiqis.is_empty() {
+            col = col.push(text("Sem FIQI nos Dados P/ OP.").size(14).style(text::secondary));
+        } else if sem {
+            col = col.push(text("Algum item mostrado não tem FIQI nos Dados P/ OP.").size(12).style(text::warning));
+        }
+        for f in fiqis {
+            if !f.encontrada {
+                col = col.push(text(format!("A FIQI {} não veio do servidor (foi excluída?).", f.nome)).size(14).style(text::warning));
+                continue;
+            }
+            let instrucao = if f.operacao.trim().is_empty() {
+                text("Sem instrução de operação na FIQI.").size(14).style(text::secondary)
+            } else {
+                text(f.operacao.as_str()).size(16)
+            };
+            col = col.push(
+                column![
+                    row![
+                        text("Instrução de operação").size(16).font(negrito()),
+                        text(format!("FIQI: {}", f.nome)).size(12).style(text::secondary),
+                    ]
+                    .spacing(12)
+                    .align_y(Center),
+                    instrucao,
+                ]
+                .spacing(6),
+            );
+            col = col.push(text(format!("Fotos e anexos ({})", f.anexos.len())).size(16).font(negrito()));
+            if f.anexos.is_empty() {
+                col = col.push(text("Nenhum anexo na FIQI.").size(14).style(text::secondary));
+            } else {
+                col = col.push(iced::widget::Row::with_children(f.anexos.iter().map(|a| self.view_anexo(a))).spacing(12).wrap());
+            }
         }
         container(col).padding(14).width(Fill).style(container::bordered_box).into()
     }

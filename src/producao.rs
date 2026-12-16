@@ -18,7 +18,7 @@
 //! todas as OPs em aberto já consumiram (o eGestor só baixa o estoque quando a OP
 //! é encerrada).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -67,6 +67,8 @@ pub struct Linha {
     pub dados_op: SituacaoDadosOp,
     /// Volumes lançados no realizado parcial (do mais antigo ao mais novo).
     pub volumes: Vec<Volume>,
+    /// Números dos volumes (1 = primeiro) já retirados em palets fechados (Injeção).
+    pub retirados: HashSet<usize>,
 }
 
 /// Se o produto da linha tem Dados P/ OP.
@@ -114,6 +116,8 @@ pub struct Checklist {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemChecklist {
+    /// Não muda quando a checklist é editada (as respostas apontam para ele).
+    pub id: i64,
     pub descricao: String,
     /// Respostas possíveis (ex.: Sim, Não, Não aplica).
     pub opcoes: Vec<String>,
@@ -174,6 +178,21 @@ pub struct Insumo {
 }
 
 impl Linha {
+    /// Peças dos volumes retirados em palets.
+    pub fn retirado(&self) -> f64 {
+        self.volumes.iter().enumerate().filter(|(i, _)| self.retirados.contains(&(i + 1))).map(|(_, v)| v.quant).sum()
+    }
+
+    /// Volumes lançados ainda na máquina (não retirados em palet).
+    pub fn volumes_em_maquina(&self) -> usize {
+        (1..=self.volumes.len()).filter(|n| !self.retirados.contains(n)).count()
+    }
+
+    /// Feito parcial menos o que já saiu em palets.
+    pub fn em_maquina(&self) -> f64 {
+        (self.feito - self.retirado()).max(0.0)
+    }
+
     pub fn peso_total(&self) -> f64 {
         self.quant * self.peso_un
     }
@@ -361,6 +380,7 @@ fn checklist(c: &Value) -> Checklist {
         itens: lista_de(&c["itens"])
             .iter()
             .map(|i| ItemChecklist {
+                id: inteiro(&i["id"]).unwrap_or_default(),
                 descricao: texto(&i["descricao"]),
                 opcoes: lista_de(&i["opcoes"]).iter().map(texto).filter(|o| !o.is_empty()).collect(),
             })
@@ -650,6 +670,7 @@ pub fn montar(
                         insumos,
                         dados_op,
                         volumes: Vec::new(),
+                        retirados: HashSet::new(),
                     }
                 })
                 .collect();
@@ -675,9 +696,6 @@ pub struct Volume {
     pub operador: String,
     /// "14/12/2026 09:36" (hora local).
     pub em: String,
-    /// Qualidade já verificou este volume. Ainda não há onde registrar a
-    /// verificação no servidor: por enquanto sempre `false`.
-    pub verificado: bool,
 }
 
 /// Se o volume `n` (1 = primeiro) de `total` previstos passa pela Qualidade.
@@ -739,7 +757,6 @@ fn volumes_de(lancamentos: &[Value]) -> HashMap<(usize, i64), Vec<Volume>> {
             quant,
             operador: operador.clone().unwrap_or_else(|| "—".into()),
             em: data_hora(&texto(&l["em"])),
-            verificado: false,
         };
         let realizado = num(&l["realizado"]);
 
@@ -929,7 +946,7 @@ mod testes {
                 id: 2,
                 nome: "Padrão".into(),
                 criticidades: vec![1, 4],
-                itens: vec![ItemChecklist { descricao: "Rebarba?".into(), opcoes: vec!["Sim".into(), "Não".into()] }],
+                itens: vec![ItemChecklist { id: 1, descricao: "Rebarba?".into(), opcoes: vec!["Sim".into(), "Não".into()] }],
                 encontrada: true,
                 ..Checklist::default()
             }),

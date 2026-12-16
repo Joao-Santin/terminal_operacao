@@ -33,6 +33,8 @@ pub enum Estado {
     Desconectado(String),
     /// Os dados de produção podem ter mudado no servidor: recarregue.
     Recarregar,
+    /// As permissões dos botões mudaram no servidor: recarregue.
+    Permissoes,
 }
 
 /// Identifica este programa aberto (`x-cliente-id`).
@@ -95,6 +97,39 @@ pub fn get_json(raiz: &str, caminho: &str) -> Result<serde_json::Value> {
     serde_json::from_str(&corpo).with_context(|| format!("resposta inválida do servidor em {caminho}"))
 }
 
+/// `PUT {raiz}{caminho}` com JSON; devolve o JSON da resposta (bloqueia: chame fora da interface).
+pub fn put_json(raiz: &str, caminho: &str, corpo: &serde_json::Value) -> Result<serde_json::Value> {
+    enviar_json(reqwest::Method::PUT, raiz, caminho, corpo)
+}
+
+/// `POST {raiz}{caminho}` com JSON; devolve o JSON da resposta (bloqueia: chame fora da interface).
+pub fn post_json(raiz: &str, caminho: &str, corpo: &serde_json::Value) -> Result<serde_json::Value> {
+    enviar_json(reqwest::Method::POST, raiz, caminho, corpo)
+}
+
+fn enviar_json(metodo: reqwest::Method, raiz: &str, caminho: &str, corpo: &serde_json::Value) -> Result<serde_json::Value> {
+    let resp = cliente_http(crate::config::tipo(), Some(Duration::from_secs(30)))?
+        .request(metodo, format!("{raiz}{caminho}"))
+        .header("content-type", "application/json")
+        .body(corpo.to_string())
+        .send()
+        .map_err(|e| anyhow::anyhow!("sem conexão com o servidor em {raiz} ({e})"))?;
+    let status = resp.status();
+    let texto = resp.text().with_context(|| format!("resposta incompleta do servidor em {caminho}"))?;
+    if !status.is_success() {
+        let msg = serde_json::from_str::<serde_json::Value>(&texto)
+            .ok()
+            .and_then(|v| v["erro"].as_str().map(String::from))
+            .unwrap_or(texto);
+        anyhow::bail!("{msg} ({status})");
+    }
+    // Sem corpo (204 No Content): null.
+    if texto.trim().is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    serde_json::from_str(&texto).with_context(|| format!("resposta inválida do servidor em {caminho}"))
+}
+
 /// Confere a senha da aba Configurações no servidor (`SENHA_CONFIG_TERMINAL_OP`
 /// de lá; a senha em si nunca vem para o terminal). `Ok(false)` = senha errada.
 /// Bloqueia: chame fora da interface.
@@ -139,6 +174,12 @@ pub fn get_bytes(raiz: &str, caminho: &str) -> Result<Vec<u8>> {
     Ok(resp.bytes().with_context(|| format!("resposta incompleta do servidor em {caminho}"))?.to_vec())
 }
 
+/// O aviso é das permissões dos botões?
+fn aviso_permissoes(dados: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(dados)
+        .is_ok_and(|v| v["tipo"] == "dados" && v["recurso"] == "permissoes_terminal")
+}
+
 /// O aviso (`data:` do SSE) pede para recarregar a produção?
 fn aviso_recarrega(dados: &str, tipo: Option<TipoTerminal>) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(dados) else { return false };
@@ -147,7 +188,7 @@ fn aviso_recarrega(dados: &str, tipo: Option<TipoTerminal>) -> bool {
         Some("sync") => v["estado"] == "concluido",
         Some("dados") => match v["recurso"].as_str() {
             Some("parciais") => true,
-            Some("dados_op" | "checklists" | "fiqi") => tipo == Some(TipoTerminal::Injecao),
+            Some("dados_op" | "checklists" | "fiqi" | "checklist_setup" | "fiqi_assinada" | "instrucao_lida" | "volume_verificado" | "palet") => tipo == Some(TipoTerminal::Injecao),
             _ => false,
         },
         _ => false,
@@ -193,11 +234,14 @@ fn escutar(raiz: &str, tipo: Option<TipoTerminal>, tx: &mpsc::UnboundedSender<Es
     }
     for linha in BufReader::new(resp).lines() {
         let linha = linha?;
-        if let Some(dados) = linha.strip_prefix("data:")
-            && aviso_recarrega(dados.trim(), tipo)
-            && tx.unbounded_send(Estado::Recarregar).is_err()
-        {
-            return Ok(());
+        if let Some(dados) = linha.strip_prefix("data:") {
+            let dados = dados.trim();
+            if aviso_recarrega(dados, tipo) && tx.unbounded_send(Estado::Recarregar).is_err() {
+                return Ok(());
+            }
+            if aviso_permissoes(dados) && tx.unbounded_send(Estado::Permissoes).is_err() {
+                return Ok(());
+            }
         }
         if tx.is_closed() {
             return Ok(());

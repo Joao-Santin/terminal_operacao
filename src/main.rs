@@ -14,9 +14,13 @@ mod balanca;
 mod conexao;
 mod config;
 mod gui;
+mod instrucao;
 mod operador;
+mod palet;
+mod permissoes;
 mod producao;
 mod rfid;
+mod setup;
 
 /// Carrega o `.env` da pasta atual (ou acima); se não houver, o da pasta do executável
 /// (ou acima), para funcionar também ao abrir o `.exe` direto de `target\release`.
